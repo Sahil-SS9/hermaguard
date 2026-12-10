@@ -14,6 +14,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   labelled `REFUTED`, "likely false positive". The cap is now the account's
   current task count plus 64, the evidence records the cap applied, and where
   tasks cannot be counted (no `/proc`) no cap is set and the record says so.
+- **A PoC that crashes before its signal is `UNVERIFIED`.** With
+  `--expect-output`, a run that exited non-zero without printing the expected
+  text was labelled `REFUTED`, "likely false positive", although the tool's
+  own help says a crash before the signal proves nothing. `REFUTED` now means
+  what it says: the PoC ran to the end and the signal was absent.
 
 ### Fixed - GitHub Action and pre-scan told the truth about unfinished scans
 

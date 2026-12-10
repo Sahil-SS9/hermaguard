@@ -243,6 +243,12 @@ def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
             if signal_observed:
                 evidence["verdict"] = VERIFIED
                 evidence["signal"] = "; ".join(signal_observed)
+            elif exit_code != 0:
+                # Died without showing the expected output. That is a PoC that
+                # did not get to make its point, not evidence the finding is false.
+                evidence["verdict"] = UNVERIFIED
+                evidence["signal"] = (f"PoC exited {exit_code} before producing the expected output — "
+                                      "it may have failed for another reason; nothing proven")
             else:
                 evidence["verdict"] = REFUTED
                 evidence["signal"] = "expected signal NOT observed — likely false positive"

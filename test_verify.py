@@ -157,6 +157,35 @@ class TestRealPoCRuns(unittest.TestCase):
             self.assertLessEqual(len(ev["stdout"]), V.MAX_OUTPUT_BYTES + 100)
 
 
+class TestVerdictHonesty(unittest.TestCase):
+    """A verdict must say what the run showed, and nothing more."""
+
+    CRASH = "raise RuntimeError('unrelated crash before the signal')\n"
+
+    def test_crash_before_the_signal_is_unverified_not_refuted(self):
+        # The PoC died before it could show anything. That is not evidence the
+        # finding is false, so it must not be labelled "likely false positive".
+        with tempfile.TemporaryDirectory() as d:
+            poc = _write(d, "poc.py", self.CRASH)
+            ev = V.run_poc(poc, None, expect_output="DOUBLE-SPEND")
+            self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+            self.assertEqual(ev["exit_code"], 1)
+            self.assertIn("before", ev["signal"])
+
+    def test_clean_run_without_the_signal_is_still_refuted(self):
+        with tempfile.TemporaryDirectory() as d:
+            poc = _write(d, "poc.py", "print('ran to the end, nothing went wrong')\n")
+            ev = V.run_poc(poc, None, expect_output="DOUBLE-SPEND")
+            self.assertEqual(ev["verdict"], "REFUTED", ev)
+            self.assertEqual(ev["exit_code"], 0)
+
+    def test_signal_seen_is_verified(self):
+        with tempfile.TemporaryDirectory() as d:
+            poc = _write(d, "poc.py", "print('DOUBLE-SPEND: 2 withdrawals')\n")
+            ev = V.run_poc(poc, None, expect_output="DOUBLE-SPEND")
+            self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
+
 @unittest.skipUnless(V._POSIX and V._HAS_RESOURCE, "process limits are POSIX-only")
 class TestSandboxProcessLimit(unittest.TestCase):
     """RLIMIT_NPROC counts every task of the USER, not just the PoC's.
