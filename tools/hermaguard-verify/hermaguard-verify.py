@@ -12,8 +12,9 @@ Division of labour:
   - This tool RUNS it deterministically and judges the result.
 
 Verdicts:
-  VERIFIED    PoC ran to its terminal condition and the expected signal
-              was observed (expected_exit / expected_output regex).
+  VERIFIED    PoC ran to its terminal condition and every expected signal
+              was observed (non-zero exit and/or the output regex; with both
+              flags, both).
   REFUTED     PoC ran cleanly — expected signal absent. The finding is
               likely a false positive.
   UNVERIFIED  PoC could not run (timeout, crash-before-signal, missing
@@ -231,24 +232,30 @@ def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
 
         # ---- Deterministic verdict from execution evidence ----
         combined = (stdout or "") + "\n" + (stderr or "")
+        failed = exit_code != 0
+        matched = bool(expect_output) and re.search(expect_output, combined) is not None
         signal_observed = []
-        if expect_fail:
-            if exit_code != 0:
-                signal_observed.append(f"non-zero exit ({exit_code})")
-        if expect_output:
-            if re.search(expect_output, combined):
-                signal_observed.append(f"output matched /{expect_output}/")
+        if expect_fail and failed:
+            signal_observed.append(f"non-zero exit ({exit_code})")
+        if matched:
+            signal_observed.append(f"output matched /{expect_output}/")
 
         if expect_fail or expect_output:
-            if signal_observed:
+            # Every expectation given must be met. With both, a crash alone is
+            # not proof: any unrelated failure also exits non-zero.
+            if (failed or not expect_fail) and (matched or not expect_output):
                 evidence["verdict"] = VERIFIED
                 evidence["signal"] = "; ".join(signal_observed)
-            elif exit_code != 0:
+            elif expect_output and not matched and failed:
                 # Died without showing the expected output. That is a PoC that
                 # did not get to make its point, not evidence the finding is false.
                 evidence["verdict"] = UNVERIFIED
                 evidence["signal"] = (f"PoC exited {exit_code} before producing the expected output — "
                                       "it may have failed for another reason; nothing proven")
+            elif matched:
+                evidence["verdict"] = UNVERIFIED
+                evidence["signal"] = ("expected output seen, but the PoC exited cleanly and was expected to fail — "
+                                      "nothing proven")
             else:
                 evidence["verdict"] = REFUTED
                 evidence["signal"] = "expected signal NOT observed — likely false positive"
@@ -416,8 +423,10 @@ def admit_finding(finding: dict, report: dict, *, evidence_dir=None, repo_root=N
         return False, MISMATCHED, "the finding's own label disagrees with the record"
     expected = binding.get("expected") or {}
     exit_code = verification.get("exit_code")
-    if expected.get("expect_fail") and not expected.get("expect_output") and exit_code in (0, None):
+    if expected.get("expect_fail") and exit_code in (0, None):
         return False, CONTRADICTORY, "VERIFIED, but the PoC was expected to fail and exited cleanly"
+    if expected.get("expect_output") and "output matched" not in str(verification.get("signal") or ""):
+        return False, CONTRADICTORY, "VERIFIED, but the expected output was never observed"
     if not str(verification.get("signal") or "").strip():
         return False, CONTRADICTORY, "VERIFIED with no observed signal"
 
@@ -507,8 +516,10 @@ def main():
     p.add_argument("--target", help="Path to the target source file the PoC exercises")
     p.add_argument("--finding", help="Finding JSON (echoed into the output for traceability)")
     p.add_argument("--expect-fail", action="store_true",
-                   help="PoC is expected to exit non-zero (demonstrates the failure)")
-    p.add_argument("--expect-output", help="Regex the PoC output must match (e.g. 'TypeError')")
+                   help="PoC is expected to exit non-zero. Alone, ANY non-zero exit counts, "
+                        "including an unrelated crash; add --expect-output to require the fault's own text")
+    p.add_argument("--expect-output", help="Regex the PoC output must match (e.g. 'TypeError'). "
+                                           "With --expect-fail, both must happen")
     p.add_argument("--timeout", type=int, default=30, help="Wall-clock kill limit (s)")
     p.add_argument("--json", dest="json_out", help="Write the evidence JSON to this path")
     p.add_argument("--check-report", help="Report JSON to enforce forced-verification policy on")

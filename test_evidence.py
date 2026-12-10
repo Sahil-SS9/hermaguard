@@ -355,6 +355,23 @@ class VerifiedNeedsTheVerifiersRecord(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertEqual((f["status"], f["effective_verdict"]), ("refuted", "REFUTED"))
 
+    def test_record_verified_on_a_crash_alone_is_not_admitted_when_output_was_expected(self):
+        # Older verifier versions accepted EITHER signal, so a PoC that merely
+        # crashed got a VERIFIED record although the expected output never
+        # appeared. Such a record must not confirm a finding.
+        (self.ev / "poc.py").write_text("raise RuntimeError('unrelated crash')\n")
+        target = str(self.repo / "src" / "app.py")
+        evidence = VER.run_poc(str(self.ev / "poc.py"), target, expect_fail=True)   # VERIFIED: non-zero exit
+        self.assertEqual(evidence["verdict"], VER.VERIFIED)
+        record = VER.build_record(self.finding, evidence, poc_path=str(self.ev / "poc.py"), target_path=target,
+                                  revision=REV, expect_fail=True, expect_output="DOUBLE-SPEND")
+        record["binding"]["target"]["path"] = "src/app.py"
+        record["record_sha256"] = VER.record_digest(record)
+        (self.ev / "HG-001.json").write_text(json.dumps(record))
+        r = self.policy(self.report())
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.only(r)["status"], "contradictory")
+
     def test_unverified_record_stays_unverified(self):
         rec = self.make_record(poc=POC_CLEAN, expect_fail=False)
         self.assertEqual(rec["verification"]["verdict"], VER.UNVERIFIED)

@@ -185,6 +185,37 @@ class TestVerdictHonesty(unittest.TestCase):
             ev = V.run_poc(poc, None, expect_output="DOUBLE-SPEND")
             self.assertEqual(ev["verdict"], "VERIFIED", ev)
 
+    # --expect-fail together with --expect-output means BOTH must happen.
+
+    def test_both_expected_and_only_a_crash_is_not_verified(self):
+        # An unrelated crash satisfies "exited non-zero". It must not be
+        # accepted as proof when the fault's own output never appeared.
+        with tempfile.TemporaryDirectory() as d:
+            poc = _write(d, "poc.py", self.CRASH)
+            ev = V.run_poc(poc, None, expect_fail=True, expect_output="DOUBLE-SPEND")
+            self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    def test_both_expected_and_both_seen_is_verified(self):
+        with tempfile.TemporaryDirectory() as d:
+            poc = _write(d, "poc.py", "import sys\nprint('DOUBLE-SPEND: 2 withdrawals')\nsys.exit(3)\n")
+            ev = V.run_poc(poc, None, expect_fail=True, expect_output="DOUBLE-SPEND")
+            self.assertEqual(ev["verdict"], "VERIFIED", ev)
+            self.assertIn("non-zero exit (3)", ev["signal"])
+            self.assertIn("output matched", ev["signal"])
+
+    def test_both_expected_and_output_seen_but_clean_exit_is_unverified(self):
+        with tempfile.TemporaryDirectory() as d:
+            poc = _write(d, "poc.py", "print('DOUBLE-SPEND: 2 withdrawals')\n")
+            ev = V.run_poc(poc, None, expect_fail=True, expect_output="DOUBLE-SPEND")
+            self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+            self.assertEqual(ev["exit_code"], 0)
+
+    def test_both_expected_and_neither_seen_is_refuted(self):
+        with tempfile.TemporaryDirectory() as d:
+            poc = _write(d, "poc.py", "print('ran to the end, nothing went wrong')\n")
+            ev = V.run_poc(poc, None, expect_fail=True, expect_output="DOUBLE-SPEND")
+            self.assertEqual(ev["verdict"], "REFUTED", ev)
+
 
 @unittest.skipUnless(V._POSIX and V._HAS_RESOURCE, "process limits are POSIX-only")
 class TestSandboxProcessLimit(unittest.TestCase):

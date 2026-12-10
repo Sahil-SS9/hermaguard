@@ -19,6 +19,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   text was labelled `REFUTED`, "likely false positive", although the tool's
   own help says a crash before the signal proves nothing. `REFUTED` now means
   what it says: the PoC ran to the end and the signal was absent.
+- **`--expect-fail` with `--expect-output` needs both.** Either one used to be
+  enough, so a PoC that crashed for an unrelated reason was `VERIFIED`. Both
+  must now happen, and `--check-report` no longer admits an older record that
+  was `VERIFIED` without its expected output, or with a clean exit where a
+  failure was expected. `--expect-fail` alone still accepts any non-zero exit;
+  the help text now says so.
 
 ### Fixed - GitHub Action and pre-scan told the truth about unfinished scans
 
