@@ -22,7 +22,9 @@ Verdicts:
 Sandbox hardening (stdlib only, per-run):
   - cwd: throwaway temp dir
   - env: empty (no credentials, no HOME leakage)
-  - rlimits: CPU 10s, address space 512MB, file size 1MB, processes 16
+  - rlimits: CPU 10s, address space 512MB, file size 1MB, and a process cap of
+    64 above what the account already runs (the kernel counts every task of
+    the user, so a fixed small cap would stop any PoC that starts a thread)
   - own process group; killed hard on timeout
   - stdout/stderr captured and truncated to 4KB each in the report
 
@@ -103,14 +105,56 @@ MAX_OUTPUT_BYTES = 4096
 LIMIT_CPU_SECONDS = 10
 LIMIT_AS_BYTES = 512 * 1024 * 1024
 LIMIT_FSIZE_BYTES = 1024 * 1024
-LIMIT_NPROC = 16
+# RLIMIT_NPROC counts every task (process or thread) of the USER, not of the
+# PoC. The cap is therefore the account's current task count plus this much.
+LIMIT_NPROC_HEADROOM = 64
+_PROC = "/proc"
 
 
 def _truncate(s: str) -> str:
     return s if len(s) <= MAX_OUTPUT_BYTES else s[:MAX_OUTPUT_BYTES] + f"\n…[truncated, {len(s)} bytes total]"
 
 
-def _sandbox_limits():
+def _user_task_count():
+    """Tasks (processes and threads) the current user already runs, or None
+    when they cannot be counted (no /proc: macOS, some containers)."""
+    try:
+        uid = os.getuid()
+        names = os.listdir(_PROC)
+    except (AttributeError, OSError):
+        return None
+    total = 0
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            if os.stat(f"{_PROC}/{name}").st_uid != uid:
+                continue
+            with open(f"{_PROC}/{name}/status", encoding="ascii", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("Threads:"):
+                        total += int(line.split()[1])
+                        break
+        except (OSError, ValueError, IndexError):
+            continue        # the process ended while we were reading it
+    return total or None
+
+
+def _nproc_limit():
+    """The process cap to apply, or None for no cap. A cap that cannot be
+    placed above the account's own load is not applied: guessing would either
+    stop honest PoCs or contain nothing."""
+    if not (_HAS_RESOURCE and _POSIX):
+        return None
+    running = _user_task_count()
+    if running is None:
+        return None
+    limit = running + LIMIT_NPROC_HEADROOM
+    hard = resource.getrlimit(resource.RLIMIT_NPROC)[1]
+    return limit if hard == resource.RLIM_INFINITY else min(limit, hard)
+
+
+def _sandbox_limits(nproc_limit=None):
     """preexec_fn: apply rlimits in the child before exec. No-op when the
     resource module is unavailable (Windows) — timeout is the backstop."""
     if not _HAS_RESOURCE:
@@ -118,13 +162,15 @@ def _sandbox_limits():
     resource.setrlimit(resource.RLIMIT_CPU, (LIMIT_CPU_SECONDS, LIMIT_CPU_SECONDS))
     resource.setrlimit(resource.RLIMIT_AS, (LIMIT_AS_BYTES, LIMIT_AS_BYTES))
     resource.setrlimit(resource.RLIMIT_FSIZE, (LIMIT_FSIZE_BYTES, LIMIT_FSIZE_BYTES))
-    resource.setrlimit(resource.RLIMIT_NPROC, (LIMIT_NPROC, LIMIT_NPROC))
+    if nproc_limit is not None:
+        resource.setrlimit(resource.RLIMIT_NPROC, (nproc_limit, nproc_limit))
 
 
 def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
             expect_output: str | None = None, timeout: int = 30) -> dict:
     """Run the PoC in the sandbox and return the evidence dict."""
     tmpdir = tempfile.mkdtemp(prefix="hermaguard-verify-")
+    nproc_limit = _nproc_limit()
     try:
         # Stage the PoC and the target into the sandbox cwd. The PoC imports
         # the target by its basename — self-contained, no repo access needed.
@@ -145,7 +191,7 @@ def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
             if _POSIX:
                 # preexec_fn/start_new_session are POSIX-only; on Windows the
                 # wall-clock timeout remains the isolation backstop.
-                kwargs["preexec_fn"] = _sandbox_limits
+                kwargs["preexec_fn"] = lambda: _sandbox_limits(nproc_limit)
                 kwargs["start_new_session"] = True
             proc = subprocess.run(cmd, **kwargs)
             duration_ms = int((time.monotonic() - start) * 1000)
@@ -171,7 +217,9 @@ def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
                 "cwd": "throwaway tmpdir",
                 "rlimits_applied": _HAS_RESOURCE and _POSIX,
                 "rlimits": {"cpu_s": LIMIT_CPU_SECONDS, "as_mb": LIMIT_AS_BYTES // (1024 * 1024),
-                            "fsize_mb": LIMIT_FSIZE_BYTES // (1024 * 1024), "nproc": LIMIT_NPROC},
+                            "fsize_mb": LIMIT_FSIZE_BYTES // (1024 * 1024),
+                            # the cap actually set (None = not applied), and how it was derived
+                            "nproc": nproc_limit, "nproc_headroom": LIMIT_NPROC_HEADROOM},
                 "isolated_python": True,  # -I: no user site, no env vars, no path injection
             },
         }

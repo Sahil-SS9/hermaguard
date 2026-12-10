@@ -10,6 +10,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -154,6 +155,97 @@ class TestRealPoCRuns(unittest.TestCase):
             poc = _write(d, "poc.py", "print('x' * 100_000)\n")
             ev = V.run_poc(poc, None, expect_fail=False, expect_output=None)
             self.assertLessEqual(len(ev["stdout"]), V.MAX_OUTPUT_BYTES + 100)
+
+
+@unittest.skipUnless(V._POSIX and V._HAS_RESOURCE, "process limits are POSIX-only")
+class TestSandboxProcessLimit(unittest.TestCase):
+    """RLIMIT_NPROC counts every task of the USER, not just the PoC's.
+
+    A fixed cap below what the account already runs makes every PoC that
+    starts a thread or a process die at once, and the verifier then called
+    a real race "likely false positive". The cap must sit above the
+    account's current task count and still contain a fork bomb.
+    """
+
+    def setUp(self):
+        # Make the account busy for real, on any machine: 24 idle threads in
+        # this process count against the same per-user limit as the PoC.
+        self._stop = threading.Event()
+        self._busy = [threading.Thread(target=self._stop.wait, daemon=True) for _ in range(24)]
+        for t in self._busy:
+            t.start()
+
+    def tearDown(self):
+        self._stop.set()
+        for t in self._busy:
+            t.join()
+
+    def test_poc_that_starts_a_thread_runs_on_a_busy_account(self):
+        with tempfile.TemporaryDirectory() as d:
+            poc = _write(d, "poc.py",
+                "import threading\n"
+                "t = threading.Thread(target=lambda: None)\n"
+                "t.start(); t.join()\n"
+                "print('THREAD-RAN')\n")
+            ev = V.run_poc(poc, None, expect_output="THREAD-RAN")
+            self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
+    def test_poc_that_starts_a_process_runs_on_a_busy_account(self):
+        with tempfile.TemporaryDirectory() as d:
+            poc = _write(d, "poc.py",
+                "import subprocess, sys\n"
+                "subprocess.run([sys.executable, '-I', '-c', 'pass'], check=True)\n"
+                "print('CHILD-RAN')\n")
+            ev = V.run_poc(poc, None, expect_output="CHILD-RAN")
+            self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
+    def test_fork_bomb_is_still_contained(self):
+        with tempfile.TemporaryDirectory() as d:
+            poc = _write(d, "poc.py",
+                "import os, time\n"
+                "made = 0\n"
+                "try:\n"
+                "    for _ in range(600):\n"
+                "        if os.fork() == 0:\n"
+                "            time.sleep(2)\n"
+                "            os._exit(0)\n"
+                "        made += 1\n"
+                "    print('NO-LIMIT made=%d' % made)\n"
+                "except OSError:\n"
+                "    print('FORK-LIMIT-HIT made=%d' % made)\n")
+            ev = V.run_poc(poc, None, expect_output="FORK-LIMIT-HIT")
+            self.assertEqual(ev["verdict"], "VERIFIED", ev)
+            made = int(ev["stdout"].split("made=")[1].split()[0])
+            self.assertGreater(made, 0)     # a PoC may start processes...
+            self.assertLess(made, 600)      # ...but cannot take the machine down
+
+    def test_evidence_reports_the_limit_actually_applied(self):
+        with tempfile.TemporaryDirectory() as d:
+            poc = _write(d, "poc.py", "print('hello')\n")
+            ev = V.run_poc(poc, None)
+            limits = ev["sandbox"]["rlimits"]
+            self.assertEqual(limits["nproc_headroom"], V.LIMIT_NPROC_HEADROOM)
+            # 24 busy threads plus this process's main thread are already running
+            self.assertGreaterEqual(limits["nproc"], 25 + V.LIMIT_NPROC_HEADROOM)
+
+    def test_no_process_limit_when_tasks_cannot_be_counted(self):
+        # No /proc (macOS, some containers): a guessed cap would be wrong in
+        # one direction or the other, so none is set and the record says so.
+        saved = V._PROC
+        V._PROC = "/nonexistent-proc-for-test"
+        try:
+            self.assertIsNone(V._user_task_count())
+            with tempfile.TemporaryDirectory() as d:
+                poc = _write(d, "poc.py",
+                    "import threading\n"
+                    "t = threading.Thread(target=lambda: None)\n"
+                    "t.start(); t.join()\n"
+                    "print('THREAD-RAN')\n")
+                ev = V.run_poc(poc, None, expect_output="THREAD-RAN")
+                self.assertEqual(ev["verdict"], "VERIFIED", ev)
+                self.assertIsNone(ev["sandbox"]["rlimits"]["nproc"])
+        finally:
+            V._PROC = saved
 
 
 class TestPolicyEnforcement(unittest.TestCase):

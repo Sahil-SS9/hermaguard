@@ -6,6 +6,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed - verifier verdicts on busy machines and on crashes
+
+- **A PoC that starts a thread or a process can run.** The sandbox capped the
+  account at 16 processes, but the kernel counts every task the *user* already
+  runs, so on any busy account such a PoC died at once and a real race was
+  labelled `REFUTED`, "likely false positive". The cap is now the account's
+  current task count plus 64, the evidence records the cap applied, and where
+  tasks cannot be counted (no `/proc`) no cap is set and the record says so.
+
 ### Fixed - GitHub Action and pre-scan told the truth about unfinished scans
 
 - **Security:** the Action no longer interpolates PR-controlled values (changed
