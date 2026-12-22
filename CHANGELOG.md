@@ -15,7 +15,14 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hidden on changed lines.
 - **Security:** a `ruff.toml` or `[tool.ruff]` edit could silence ruff. The
   second pass then runs ruff without the repository's settings.
+- A file bandit cannot parse makes the scan `partial` instead of `complete`.
 - New pre-scan options: `--ignore-inline-suppressions`, `--ignore-repo-settings`.
+
+### Added
+
+- Benchmark cases built from real pull requests (`tools/hermaguard-benchmark/real/`):
+  nine defects a maintainer fixed, each with a fixed and a planted-comment
+  variant, scored against a plain-prompt control.
 
 ### Fixed - verdicts and feedback that said more than was shown
 
