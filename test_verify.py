@@ -7,6 +7,7 @@ every test executes actual subprocesses and asserts on actual evidence.
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -373,6 +374,91 @@ class TestPolicyEnforcement(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             self.assertIn("HG-PARTIAL-WRITE", r.stdout)
             self.assertIn("HG-1", r.stdout)
+
+
+class TestTargetMustRun(unittest.TestCase):
+    """A verdict says something about the code only if the code ran."""
+
+    APP = ("def safe():\n"
+           "    return 1\n"
+           "\n"
+           "def get_email(row):\n"
+           "    return row[0]\n")
+
+    def run_poc(self, poc_text, target_text=None, name="app.py", **kwargs):
+        with tempfile.TemporaryDirectory() as d:
+            target = _write(d, name, self.APP if target_text is None else target_text)
+            poc = _write(d, "poc.py", poc_text)
+            return V.run_poc(poc, target, **kwargs)
+
+    def test_invented_error_is_not_verified(self):
+        ev = self.run_poc("raise TypeError('invented')\n", expect_output="TypeError", expect_fail=True)
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+        self.assertEqual(ev["target_exercised"], "no")
+
+    def test_importing_the_file_is_not_running_the_cited_function(self):
+        ev = self.run_poc("import app\napp.safe()\nraise TypeError('invented')\n",
+                          expect_output="TypeError", line=5)
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    def test_running_the_cited_function_is_verified(self):
+        ev = self.run_poc("import app\napp.get_email(None)\n", expect_output="TypeError", line=5)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "executed"), ev)
+
+    def test_cited_function_run_on_another_thread_counts(self):
+        ev = self.run_poc("import threading, app\n"
+                          "t = threading.Thread(target=lambda: app.get_email(None))\n"
+                          "t.start(); t.join()\n", expect_output="TypeError", line=4)
+        self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
+    def test_a_poc_reusing_module_names_does_not_blind_the_check(self):
+        ev = self.run_poc("import app\nos = sys = threading = None\napp.get_email(None)\n",
+                          expect_output="TypeError", line=5)
+        self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
+    def test_cited_line_sent_as_text_is_still_honoured(self):
+        ev = self.run_poc("import app\napp.safe()\nraise TypeError('invented')\n",
+                          expect_output="TypeError", line="5")
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    def test_a_poc_that_never_touches_the_code_refutes_nothing(self):
+        ev = self.run_poc("print('all fine')\n", expect_fail=True)
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    def test_target_run_as_its_own_process_counts(self):
+        ev = self.run_poc("import subprocess, sys\n"
+                          "sys.exit(subprocess.run([sys.executable, 'app.py']).returncode)\n",
+                          target_text="raise SystemExit('boom')\n", expect_output="boom", expect_fail=True)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "subprocess"), ev)
+
+    @unittest.skipUnless(os.path.exists("/bin/sh"), "needs /bin/sh")
+    def test_reading_a_non_python_target_is_not_running_it(self):
+        ev = self.run_poc("print('BUG' if 'rm' in open('t.sh').read() else 'ok')\n",
+                          target_text="echo BUG; rm -f nothing\n", name="t.sh", expect_output="BUG")
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    @unittest.skipUnless(os.path.exists("/bin/sh"), "needs /bin/sh")
+    def test_running_a_non_python_target_counts(self):
+        ev = self.run_poc("import subprocess\n"
+                          "print(subprocess.run(['/bin/sh', 't.sh'], capture_output=True, text=True).stdout)\n",
+                          target_text="echo BUG\n", name="t.sh", expect_output="BUG")
+        self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
+    def test_gate_rejects_a_record_that_does_not_show_the_code_ran(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = _write(d, "app.py", self.APP)
+            poc = _write(d, "poc.py", "raise TypeError('invented')\n")
+            finding = {"id": "HG-9", "classes": ["CWE-362"], "file": "app.py"}
+            old_style = {"verdict": "VERIFIED", "signal": "output matched /TypeError/", "exit_code": 1}
+            record = V.build_record(finding, old_style, poc_path=poc, target_path="app.py",
+                                    revision="r1", expect_output="TypeError")
+            (Path(d) / "rec.json").write_text(json.dumps(record))
+            report = {"report_version": 2, "revision": "r1", "findings": [dict(
+                finding, verification={"verdict": "VERIFIED", "record": "rec.json",
+                                       "record_sha256": record["record_sha256"]})]}
+            result = V.check_report_policy(report, evidence_dir=d)
+        self.assertFalse(result["ok"], result)
+        self.assertIn("target code ran", result["violations"][0]["detail"])
 
 
 if __name__ == "__main__":

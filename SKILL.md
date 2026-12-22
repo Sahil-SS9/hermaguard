@@ -310,9 +310,15 @@ double-spend, injection echo, wrong output), WRITE the PoC and RUN it:
 python3 tools/hermaguard-verify/hermaguard-verify.py \
   --poc /tmp/hermaguard/poc-hg001.py --target src/app.py \
   --expect-fail --expect-output 'TypeError' --revision <reviewed-commit> \
-  --finding '{"id":"HG-001","classes":["CWE-476"],"file":"src/app.py"}' \
+  --finding '{"id":"HG-001","classes":["CWE-476"],"file":"src/app.py","line":42}' \
   --json /tmp/hermaguard/verify-hg001.json
 ```
+
+**The PoC must run the code it accuses.** Import the target and call into the
+function holding the finding's `line`, or run the file as its own process. A
+PoC that only raises the expected error, re-implements the logic, or reads the
+source gets UNVERIFIED, whatever it prints. Give `line` in `--finding` so the
+right function is checked.
 
 The verdict (VERIFIED / REFUTED / UNVERIFIED) comes from EXECUTION EVIDENCE —
 subprocess exit code and output — never from model self-report. The `--json`

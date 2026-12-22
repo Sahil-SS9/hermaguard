@@ -12,13 +12,21 @@ Division of labour:
   - This tool RUNS it deterministically and judges the result.
 
 Verdicts:
-  VERIFIED    PoC ran to its terminal condition and every expected signal
-              was observed (non-zero exit and/or the output regex; with both
-              flags, both).
-  REFUTED     PoC ran cleanly — expected signal absent. The finding is
-              likely a false positive.
-  UNVERIFIED  PoC could not run (timeout, crash-before-signal, missing
-              file). Honest label — never silently upgraded.
+  VERIFIED    PoC ran to its terminal condition, every expected signal was
+              observed (non-zero exit and/or the output regex; with both
+              flags, both) and, when a target is given, the target code ran.
+  REFUTED     The target code ran, the PoC finished cleanly and the expected
+              signal was absent. The finding is likely a false positive.
+  UNVERIFIED  PoC could not run (timeout, crash-before-signal, missing file)
+              or never ran the target code. Honest label — never silently
+              upgraded.
+
+"The target code ran" means: for a Python target, the function holding the
+finding's "line" was entered (any function when no line is given; the module
+when it has none), or the file was run as its own process. For other
+languages, the file was passed to a process the PoC started. Reading the file
+is not running it. This catches honest mistakes; it cannot stop a PoC written
+to fake it.
 
 Sandbox hardening (stdlib only, per-run):
   - cwd: throwaway temp dir
@@ -61,6 +69,7 @@ violations (check-report) or usage error; 2 = PoC could not run at all.
 """
 
 import argparse
+import ast
 import hashlib
 import json
 import posixpath
@@ -73,7 +82,7 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # Report format version; keep in step with hermaguard-coverage.py (tested).
 REPORT_VERSION = 2
@@ -191,8 +200,71 @@ def _sandbox_limits(nproc_limit=None):
         resource.setrlimit(resource.RLIMIT_NPROC, (nproc_limit, nproc_limit))
 
 
+# Runs inside the sandbox ahead of the PoC and leaves a note when the target runs.
+_WATCH = """
+def _watch(paths, lines, in_function, name, marker):
+    import os, sys, threading  # local, so the PoC cannot rebind them
+    wanted, seen = None if lines is None else frozenset(lines), set()
+    def note(kind):
+        if kind not in seen:
+            seen.add(kind)
+            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            os.write(fd, (kind + chr(10)).encode())
+            os.close(fd)
+    def trace(frame, event, arg):
+        code = frame.f_code
+        if "executed" in seen or code.co_filename not in paths:
+            return None
+        if wanted is None or (event == "line" and frame.f_lineno in wanted
+                              and (not in_function or code.co_flags & 1)):
+            note("executed")
+            return None
+        return trace
+    def audit(event, args):
+        if event in ("subprocess.Popen", "os.posix_spawn", "os.exec", "os.system"):
+            argv = args[0] if event == "os.system" else args[1]
+            parts = argv if isinstance(argv, (list, tuple)) else [argv]
+            if any(name in str(part) for part in parts):
+                note("subprocess")
+    sys.addaudithook(audit)
+    threading.settrace(trace)
+    sys.settrace(trace)
+"""
+
+
+def _cited_lines(target_path: str, line) -> tuple:
+    """(lines whose execution shows the cited code ran, whether they must run
+    inside a function). (None, False) means any execution of the file counts."""
+    try:
+        tree = ast.parse(Path(target_path).read_bytes())
+    except (OSError, SyntaxError, ValueError):
+        return None, False
+    functions = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+
+    def body(f):
+        return range(f.body[0].lineno, f.end_lineno + 1)
+
+    def span(n):
+        return n.end_lineno - n.lineno
+
+    if isinstance(line, str) and line.strip().isdigit():
+        line = int(line)
+    if isinstance(line, int):
+        holding = [f for f in functions if f.lineno <= line <= f.end_lineno]
+        if holding:
+            return sorted(body(min(holding, key=span))), True
+        statements = [n for n in ast.walk(tree)
+                      if isinstance(n, ast.stmt) and n.lineno <= line <= n.end_lineno]
+        if statements:
+            s = min(statements, key=span)
+            return list(range(s.lineno, s.end_lineno + 1)), False
+    lines = sorted({n for f in functions for n in body(f)})
+    return (lines, True) if lines else (None, False)
+
+
 def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
-            expect_output: str | None = None, timeout: int = 30) -> dict:
+            expect_output: str | None = None, timeout: int = 30,
+            line: int | None = None) -> dict:
     """Run the PoC in the sandbox and return the evidence dict."""
     tmpdir = tempfile.mkdtemp(prefix="hermaguard-verify-")
     nproc_limit = _nproc_limit()
@@ -201,8 +273,13 @@ def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
         # the target by its basename — self-contained, no repo access needed.
         staged_poc = os.path.join(tmpdir, "poc.py")
         shutil.copy(poc_path, staged_poc)
+        watch, marker = "", os.path.join(tmpdir, ".hg-target-ran")
         if target_path:
-            shutil.copy(target_path, os.path.join(tmpdir, os.path.basename(target_path)))
+            name = os.path.basename(target_path)
+            staged = shutil.copy(target_path, os.path.join(tmpdir, name))
+            lines, in_function = _cited_lines(staged, line) if name.endswith(".py") else (None, False)
+            paths = {staged, os.path.realpath(staged), name}
+            watch = f"{_WATCH}\n_watch({paths!r}, {lines!r}, {in_function!r}, {name!r}, {marker!r})\n"
 
         start = time.monotonic()
         try:
@@ -211,7 +288,7 @@ def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
             # pass the sandbox dir explicitly so `import app` resolves to the
             # STAGED copy, never the repo original.
             cmd = [sys.executable, "-I", "-c",
-                   f"import sys; sys.path.insert(0, {tmpdir!r}); exec(open({os.path.join(tmpdir, 'poc.py')!r}).read())"]
+                   f"import sys; sys.path.insert(0, {tmpdir!r})\n{watch}\nexec(open({staged_poc!r}).read())"]
             kwargs = dict(cwd=tmpdir, env={}, capture_output=True, text=True, timeout=timeout)
             if _POSIX:
                 # preexec_fn/start_new_session are POSIX-only; on Windows the
@@ -231,7 +308,16 @@ def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
             stderr = _truncate((e.stderr or b"").decode() if isinstance(e.stderr, bytes) else (e.stderr or ""))
             timed_out = True
 
+        exercised = None
+        if target_path:
+            try:
+                notes = Path(marker).read_text().split()
+            except OSError:
+                notes = []
+            exercised = "executed" if "executed" in notes else "subprocess" if notes else "no"
+
         evidence = {
+            "target_exercised": exercised,
             "exit_code": exit_code,
             "stdout": stdout,
             "stderr": stderr,
@@ -292,6 +378,10 @@ def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
             else:
                 evidence["verdict"] = UNVERIFIED
                 evidence["signal"] = "clean run with no expectation specified — nothing proven"
+        if exercised == "no" and evidence["verdict"] != UNVERIFIED:
+            evidence["signal"] = ("the target code never ran, so nothing about it is proven — "
+                                  "import and call it, or run the file")
+            evidence["verdict"] = UNVERIFIED
         return evidence
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -443,6 +533,8 @@ def admit_finding(finding: dict, report: dict, *, evidence_dir=None, repo_root=N
         return False, REFUTED_S, "the verifier REFUTED this finding; it cannot be presented as confirmed"
     if verdict != VERIFIED:
         return False, UNVERIFIED_S, f"record verdict is {verdict!r}"
+    if verification.get("target_exercised") not in ("executed", "subprocess"):
+        return False, UNVERIFIED_S, "record does not show the target code ran (re-run the PoC with this version)"
     if (ref.get("verdict") not in (None, VERIFIED)):
         return False, MISMATCHED, "the finding's own label disagrees with the record"
     expected = binding.get("expected") or {}
@@ -461,7 +553,8 @@ def admit_finding(finding: dict, report: dict, *, evidence_dir=None, repo_root=N
             return False, ABSENT, "rerun requested but the recorded PoC is missing or altered"
         if tgt is None or not tgt.is_file():
             return False, ABSENT, "rerun requested but the target file is not available under --repo-root"
-        again = run_poc(str(poc), str(tgt), bool(expected.get("expect_fail")), expected.get("expect_output"))
+        again = run_poc(str(poc), str(tgt), bool(expected.get("expect_fail")), expected.get("expect_output"),
+                        line=(record.get("finding") or {}).get("line"))
         if again.get("verdict") != VERIFIED:
             return False, CONTRADICTORY, f"re-running the PoC gave {again.get('verdict')}, not VERIFIED"
     return True, "admitted", "verifier record matches the finding, revision, target and result"
@@ -577,10 +670,11 @@ def main():
         p.error("--poc or --check-report required")
 
     finding = json.loads(args.finding) if args.finding else {}
-    evidence = run_poc(args.poc, args.target, args.expect_fail, args.expect_output, args.timeout)
+    evidence = run_poc(args.poc, args.target, args.expect_fail, args.expect_output, args.timeout,
+                       line=finding.get("line"))
     out = build_record(finding, evidence, poc_path=args.poc, target_path=args.target,
-                       revision=args.revision, symbol=args.symbol,
-                       expect_fail=args.expect_fail, expect_output=args.expect_output)
+                       revision=args.revision, symbol=args.symbol, expect_fail=args.expect_fail,
+                       expect_output=args.expect_output)
     evidence = out["verification"]
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(out, indent=2))
