@@ -290,7 +290,7 @@ def _parse_gosec(output: str) -> list:
     except json.JSONDecodeError:
         return []
     findings = []
-    for issue in data.get("Issues", []) if isinstance(data, dict) else (data if isinstance(data, list) else []):
+    for issue in (data.get("Issues") or []) if isinstance(data, dict) else (data if isinstance(data, list) else []):
         findings.append({
             "tool": "gosec",
             "rule_id": issue.get("rule_id", ""),
@@ -416,16 +416,33 @@ STRICT_FLAGS = {
 ISOLATE_FLAGS = {"ruff": ["--isolated"]}
 
 
-def _unparsed_files(tool: str, output: str) -> list:
-    """Files a tool says it could not parse. bandit skips these and still exits
-    cleanly, so without this the scan reads as complete."""
-    if tool != "bandit":
-        return []
+# Tools whose whole output is one JSON document, and its type.
+JSON_OUTPUT = {"bandit": dict, "semgrep": dict, "gosec": dict, "eslint": list}
+
+
+def _unread(tool: str, output: str) -> str | None:
+    """Why a cleanly finished run did not read everything, or None. These tools
+    exit normally after skipping a file or part of one, which is not a clean
+    result for it."""
+    if tool not in JSON_OUTPUT or (tool == "gosec" and not output.strip()):
+        return None                       # gosec -quiet prints nothing when clean
     try:
-        errors = json.loads(output).get("errors") or []
-        return sorted({os.path.basename(str(e.get("filename", "?"))) for e in errors})
-    except (ValueError, AttributeError):
-        return []
+        data = json.loads(output)
+    except ValueError:
+        return "gave output that is not JSON"
+    if not isinstance(data, JSON_OUTPUT[tool]):
+        return "gave output in an unexpected form"
+    if tool == "bandit":
+        names = [e.get("filename") for e in data.get("errors") or []]
+    elif tool == "semgrep":
+        names = [e.get("path") or e.get("type") for e in data.get("errors") or []]
+    elif tool == "gosec":
+        names = list(data.get("Golang errors") or {})
+    else:
+        names = [f.get("filePath") for f in data if any(m.get("fatal") for m in f.get("messages", []))]
+    if not names:
+        return None
+    return "could not parse " + ", ".join(sorted({os.path.basename(str(n)) for n in names})[:5])
 
 
 def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False,
@@ -469,14 +486,14 @@ def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False,
     if parser is None:
         return f"{tool_def['name']} no parser registered ({parser_name})", []
     try:
+        unread = _unread(tool_def["name"], result.stdout)
         findings = parser(result.stdout.strip())
     except Exception as e:
         return f"{tool_def['name']} parse error: {e}", []
 
-    unread = _unparsed_files(tool_def["name"], result.stdout)
     if unread:
         # keep what was found in the files it did read
-        return f"{tool_def['name']} could not parse {', '.join(unread[:5])}", findings
+        return f"{tool_def['name']} {unread}", findings
     return None, findings
 
 
@@ -711,6 +728,7 @@ def run_prescan(files: list, restrict_tools: list | None = None,
             note_skipped(f"semgrep-generic ({err})")
             for f in pending:
                 failures.setdefault(f, []).append(err)
+            all_findings.extend(findings)
         else:
             note_run("semgrep")
             all_findings.extend(findings)
