@@ -30,7 +30,7 @@ def compile_rules(min_dismissals: int = 3) -> list:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
 
-    # Find patterns: (source_agent, trigger_condition) pairs dismissed 3+ times
+    # A dismissal is about one file: group by it, and make no rule without one.
     rows = conn.execute("""
         SELECT 
             source_agent,
@@ -39,8 +39,8 @@ def compile_rules(min_dismissals: int = 3) -> list:
             COUNT(*) as dismissals,
             GROUP_CONCAT(DISTINCT finding_id) as finding_ids
         FROM findings
-        WHERE status = 'dismissed-false-positive'
-        GROUP BY source_agent, trigger_condition
+        WHERE status = 'dismissed-false-positive' AND COALESCE(file_path, '') != ''
+        GROUP BY source_agent, trigger_condition, file_path
         HAVING COUNT(*) >= ?
         ORDER BY dismissals DESC
     """, (min_dismissals,)).fetchall()
@@ -112,6 +112,7 @@ def main():
             # json.dumps yields a valid double-quoted scalar (YAML is a JSON
             # superset here), so quotes/backslashes in the pattern can't break the file.
             f.write(f"  pattern: {json.dumps(r['pattern'])}\n")
+            f.write(f"  file_scope: {json.dumps(r['file_scope'])}\n")
             f.write(f"  agent: {r['agent']}\n")
             f.write(f"  dismissals: {r['dismissals']}\n")
             f.write(f"\n")

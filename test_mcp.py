@@ -165,11 +165,16 @@ class TestE2EStdio(unittest.TestCase):
                 self.assertEqual(r["error"]["code"], -32602)
                 self.assertIn("enum", r["error"]["message"])
 
-                # 6. accept_finding — valid dismissals (3x → suppression rule)
-                for i in range(3):
+                # 6. accept_finding — the same warning dismissed in 3 runs → rule
+                for i, run_id in enumerate(("HG-TEST-1", "HG-TEST-2", "HG-TEST-3")):
+                    if i:
+                        s.send({"jsonrpc": "2.0", "id": 40 + i, "method": "tools/call",
+                                "params": {"name": "record_findings",
+                                           "arguments": {"run_id": run_id,
+                                                         "findings_json": json.dumps(report)}}})
                     r = s.send({"jsonrpc": "2.0", "id": 10 + i, "method": "tools/call",
                                 "params": {"name": "accept_finding",
-                                           "arguments": {"finding_id": "HG-001",
+                                           "arguments": {"finding_id": "HG-001", "run_id": run_id,
                                                          "action": "dismissed-false-positive",
                                                          "note": f"fp #{i}"}}})
                     self.assertIn("result", r)
@@ -181,14 +186,13 @@ class TestE2EStdio(unittest.TestCase):
                 self.assertGreaterEqual(len(rules), 1)
                 self.assertIn("suppress-", rules[0]["rule_id"])
 
-                # 8. query_agent_precision — 1 finding dismissed of 1 triaged = 0% precision.
-                #    (3 dismissal EVENTS happened, but precision counts findings.)
+                # 8. query_agent_precision — 3 findings dismissed of 3 triaged = 0% precision.
                 r = s.send({"jsonrpc": "2.0", "id": 21, "method": "tools/call",
                             "params": {"name": "query_agent_precision",
                                        "arguments": {"agent_name": "adversarial", "window_days": 30}}})
                 stats = json.loads(r["result"]["content"][0]["text"])
-                self.assertEqual(stats["dismissed_false_positive"], 1)
-                self.assertEqual(stats["total_findings"], 1)
+                self.assertEqual(stats["dismissed_false_positive"], 3)
+                self.assertEqual(stats["total_findings"], 3)
                 self.assertEqual(stats["overall_precision_pct"], 0.0)
 
                 # 9. get_run — full details
@@ -198,7 +202,7 @@ class TestE2EStdio(unittest.TestCase):
                 run = json.loads(r["result"]["content"][0]["text"])
                 self.assertEqual(run["run"]["run_id"], "HG-TEST-1")
                 self.assertEqual(len(run["findings"]), 1)
-                self.assertEqual(len(run["acceptance_events"]), 3)
+                self.assertEqual(len(run["acceptance_events"]), 1)
 
                 # 10. unknown tool → -32601
                 r = s.send({"jsonrpc": "2.0", "id": 30, "method": "tools/call",
@@ -219,7 +223,7 @@ class TestE2EStdio(unittest.TestCase):
 
 
 class TestHistoryAndScope(unittest.TestCase):
-    """Finding ids restart every run."""
+    """Finding ids restart every run, and a dismissal is about one file."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -256,6 +260,22 @@ class TestHistoryAndScope(unittest.TestCase):
         self.assertEqual(self.findings_of("r1")[0]["status"], "open")
         self.assertEqual(self.dismiss(run_id="r1")["run_id"], "r1")
         self.assertEqual(self.findings_of("r1")[0]["status"], "dismissed-false-positive")
+
+    def test_dismissing_one_finding_repeatedly_makes_no_rule(self):
+        self.record("r1", "2026-01-01")
+        for _ in range(3):
+            self.dismiss()
+        self.assertEqual(MCP.tool_get_suppression_rules(self.conn), [])
+
+    def test_three_runs_in_one_file_make_a_rule_for_that_file(self):
+        for n, file in enumerate(("src/app.py", "src/app.py", "src/other.py"), 1):
+            self.record(f"r{n}", f"2026-01-0{n}", file=file)
+            self.dismiss()
+        self.assertEqual(MCP.tool_get_suppression_rules(self.conn), [], "two files must not add up")
+        self.record("r4", "2026-01-04")
+        self.dismiss()
+        rules = MCP.tool_get_suppression_rules(self.conn)
+        self.assertEqual([(r["file_scope"], r["dismissals"]) for r in rules], [("src/app.py", 3)])
 
     def test_recording_a_run_again_keeps_its_dismissals(self):
         self.record("r1", "2026-01-01")

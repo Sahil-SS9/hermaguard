@@ -16,6 +16,7 @@ Requirements: Python 3.10+, no pip deps (stdlib only).
 Run: python3 hermaguard-feedback.py
 """
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -95,7 +96,16 @@ def get_db():
         CREATE INDEX IF NOT EXISTS idx_acceptance_finding ON acceptance_events(finding_id);
     """)
     conn.commit()
+    _ensure_columns(conn)
     return conn
+
+
+def _ensure_columns(conn):
+    """Add columns introduced after a database was first created."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(suppression_rules_cache)")}
+    if "file_scope" not in columns:
+        conn.execute("ALTER TABLE suppression_rules_cache ADD COLUMN file_scope TEXT")
+        conn.commit()
 
 
 # ── MCP Protocol (stdio JSON-RPC) ───────────────────────────────────────────
@@ -369,27 +379,25 @@ def tool_accept_finding(conn, args):
     # If dismissed as false positive, check if pattern should become a suppression rule
     if action == "dismissed-false-positive":
         row = conn.execute("SELECT file_path, trigger_condition, source_agent FROM findings WHERE finding_id = ?", (fid,)).fetchone()
-        if row:
-            # Count how many times this pattern was dismissed — from the
-            # acceptance EVENTS table, not the findings table: a single
-            # finding row is updated in place, so counting rows would
-            # never reach the threshold for repeated dismissals.
-            pattern = f"{row['source_agent']}:{row['trigger_condition'][:80]}"
+        # A rule belongs to one file, so a finding without a file makes none.
+        if row and row["file_path"]:
+            # Count dismissed findings, not clicks: repeating the action on one
+            # finding is still one judgement.
+            key = (row["source_agent"], row["trigger_condition"], row["file_path"])
             count = conn.execute(
-                "SELECT COUNT(*) FROM acceptance_events "
-                "WHERE finding_id IN ("
-                "  SELECT finding_id FROM findings WHERE source_agent = ? AND trigger_condition = ?"
-                ") AND action = 'dismissed-false-positive'",
-                (row["source_agent"], row["trigger_condition"]),
+                "SELECT COUNT(*) FROM findings WHERE source_agent = ? AND trigger_condition = ? "
+                "AND file_path = ? AND status = 'dismissed-false-positive'", key,
             ).fetchone()[0]
 
             if count >= 3:
-                rule_id = f"suppress-{fid}"
+                _ensure_columns(conn)
+                rule_id = "suppress-" + hashlib.sha256("\0".join(key).encode()).hexdigest()[:12]
                 conn.execute(
                     """INSERT OR REPLACE INTO suppression_rules_cache
-                       (rule_id, pattern, reason, created_at, dismissals)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    (rule_id, pattern, f"Dismissed {count}x as false positive", now, count),
+                       (rule_id, pattern, reason, created_at, dismissals, file_scope)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (rule_id, f"{row['source_agent']}:{row['trigger_condition'][:80]}",
+                     f"Dismissed {count}x as false positive", now, count, row["file_path"]),
                 )
 
     conn.commit()
@@ -464,11 +472,14 @@ def tool_query_agent_precision(conn, args):
 
 
 def tool_get_suppression_rules(conn, args=None):
+    _ensure_columns(conn)
     rows = conn.execute(
-        "SELECT rule_id, pattern, reason, dismissals FROM suppression_rules_cache ORDER BY dismissals DESC"
+        "SELECT rule_id, pattern, reason, dismissals, file_scope FROM suppression_rules_cache "
+        "ORDER BY dismissals DESC"
     ).fetchall()
     return [
-        {"rule_id": r["rule_id"], "pattern": r["pattern"], "reason": r["reason"], "dismissals": r["dismissals"]}
+        {"rule_id": r["rule_id"], "pattern": r["pattern"], "reason": r["reason"],
+         "dismissals": r["dismissals"], "file_scope": r["file_scope"]}
         for r in rows
     ]
 
