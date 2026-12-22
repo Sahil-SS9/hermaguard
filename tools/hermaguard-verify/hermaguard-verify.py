@@ -23,9 +23,9 @@ Verdicts:
 
 "The target code ran" means: for a Python target, the function holding the
 finding's "line" was entered (any function when no line is given; the module
-when it has none), or a process naming the file was started with subprocess.
-For other languages only the second applies. Reading the file is not running
-it. This catches honest mistakes; it cannot stop a PoC written
+when it has none), or a process that runs the file (or a program compiled from
+it) was started with subprocess. For other languages only the second applies.
+Reading, checking or compiling the file is not running it. This catches honest mistakes; it cannot stop a PoC written
 to fake it.
 
 Sandbox hardening (stdlib only, per-run):
@@ -207,6 +207,72 @@ def _sandbox_limits(nproc_limit=None):
 
 # Runs inside the sandbox ahead of the PoC and leaves a note when the target runs.
 _WATCH = """
+def _runs(args, name, built, depth=0):
+    # True when this command runs the file called name. Printing, searching,
+    # syntax-checking or compiling it is not running it. built collects what a
+    # compiler made from it, because running that does count.
+    import os, re, shlex
+    base = os.path.basename
+    if isinstance(args, (str, bytes)):
+        lexer = shlex.shlex(os.fsdecode(args), posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        command, commands = [], []
+        for token in lexer:
+            if token and not token.strip("();<>|&"):
+                commands.append(command)
+                command = []
+            else:
+                command.append(token)
+        return any([_runs(c, name, built, depth) for c in commands + [command] if c])
+    parts = [os.fsdecode(p) for p in args]
+    while parts and (base(parts[0]) in ("env", "nohup", "nice", "timeout", "stdbuf", "setsid", "exec", "npx")
+                     or "=" in parts[0].split("/")[0]):
+        parts = parts[1:]
+        while parts and (parts[0].startswith("-") or re.fullmatch(r"[0-9.]+[smhd]?", parts[0])):
+            parts = parts[1:]
+    if not parts:
+        return False
+    program, rest = base(parts[0]), parts[1:]
+    if program == name:
+        return True
+    if os.path.realpath(parts[0]) in built or (program == "java" and "java" in built):
+        return True
+    if re.fullmatch(r"(gcc|cc|clang|g[+][+]|c[+][+]|clang[+][+])(-[0-9.]+)?|rustc|javac|tsc|go", program) \\
+            and any(base(p) == name for p in rest) and rest[:1] != ["run"]:
+        stem = os.path.splitext(name)[0]
+        made = [rest[i + 1] for i, p in enumerate(rest[:-1]) if p == "-o"] or [
+            {"rustc": stem, "go": stem, "tsc": stem + ".js"}.get(program, "a.out")]
+        built.extend(os.path.realpath(p) for p in made)
+        if program == "javac":
+            built.append("java")
+        return False
+    shell = re.fullmatch(r"(ba|da|z|k|a)?sh", program)
+    if not shell and not re.fullmatch(r"(python|pypy)[0-9.]*|node|deno|bun|ruby|perl|php|lua[0-9.]*|Rscript|java|go"
+                                      r"|tsx|ts-node", program):
+        return False
+    check_only = {"node": ("-c", "--check"), "php": ("-l",), "ruby": ("-c",), "perl": ("-c",)}.get(
+        program, ("-n",) if shell else ())
+    if program in ("go", "deno", "bun"):
+        if rest[:1] != ["run"]:
+            return False
+        rest = rest[1:]
+    while rest and rest[0].startswith("-") and rest[0] != "-":
+        flag = rest[0]
+        if flag in check_only:
+            return False
+        if shell and re.fullmatch("-[a-z]*c", flag):
+            return depth < 3 and len(rest) > 1 and _runs(rest[1], name, built, depth + 1)
+        if program.startswith(("python", "pypy")):
+            if flag == "-m":
+                return len(rest) > 1 and rest[1] == os.path.splitext(name)[0]
+            if flag == "-c":
+                return False
+        elif flag in ("-e", "--eval", "-p", "-r"):
+            return False
+        rest = rest[2:] if flag in ("-W", "-X", "-o", "-cp", "-classpath") else rest[1:]
+    script = os.path.realpath(rest[0]) if rest else ""
+    return bool(rest) and (base(rest[0]) == name or script in built)
+
 def _watch(paths, lines, in_function, name, marker):
     import os, subprocess, sys, threading  # local, so the PoC cannot rebind them
     wanted, seen = None if lines is None else frozenset(lines), set()
@@ -225,12 +291,14 @@ def _watch(paths, lines, in_function, name, marker):
             note("executed")
             return None
         return trace
-    started = subprocess.Popen.__init__
+    started, built = subprocess.Popen.__init__, []
     def launch(self, args, *more, **options):
         started(self, args, *more, **options)  # raises when it cannot start
-        parts = args if isinstance(args, (list, tuple)) else [args]
-        if any(name in str(part) for part in parts):
-            note("subprocess")
+        try:
+            if _runs(args, name, built):
+                note("subprocess")
+        except Exception:
+            pass                               # cannot tell: not counted
     subprocess.Popen.__init__ = launch
     threading.settrace(trace)
     sys.settrace(trace)

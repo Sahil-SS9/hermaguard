@@ -8,6 +8,7 @@ every test executes actual subprocesses and asserts on actual evidence.
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -448,6 +449,43 @@ class TestTargetMustRun(unittest.TestCase):
         # app.py is not executable, so the launch itself fails
         ev = self.run_poc("import subprocess\nsubprocess.run(['./app.py'])\n", expect_fail=True)
         self.assertEqual((ev["verdict"], ev["target_exercised"]), ("UNVERIFIED", "no"), ev)
+
+    def test_a_process_that_only_reads_the_target_does_not_count(self):
+        launches = ("['cat', 'app.py']", "['grep', 'row', 'app.py']", "['/bin/sh', '-c', 'cat app.py']",
+                    "'cat app.py', shell=True", "[sys.executable, '-m', 'py_compile', 'app.py']",
+                    "[sys.executable, '-c', 'print(1)', 'app.py']", "['/bin/sh', '-n', 'app.py']",
+                    "[sys.executable, 'other.py', 'app.py']", "['cat', 'myapp.py']")
+        for launch in launches:
+            with self.subTest(launch=launch):
+                ev = self.run_poc("import subprocess, sys\n"
+                                  "open('other.py', 'w').write('x = 1'); open('myapp.py', 'w').write('x = 1')\n"
+                                  f"subprocess.run({launch}, capture_output=True)\nprint('TypeError')\n",
+                                  expect_output="TypeError", line=5)
+                self.assertEqual((ev["verdict"], ev["target_exercised"]), ("UNVERIFIED", "no"), ev)
+
+    def test_ways_of_running_the_target_count(self):
+        launches = ("[sys.executable, 'app.py']", "[sys.executable, '-u', '-W', 'ignore', './app.py', 'arg']",
+                    "[sys.executable, '-m', 'app']", "['/usr/bin/env', 'A=1', sys.executable, 'app.py']",
+                    "f'cd . && {sys.executable} app.py | cat', shell=True",
+                    "['/bin/sh', '-c', f'{sys.executable} app.py']")
+        for launch in launches:
+            with self.subTest(launch=launch):
+                ev = self.run_poc("import subprocess, sys\n"
+                                  "import os; os.environ['PYTHONPATH'] = '.'\n"
+                                  f"r = subprocess.run({launch}, capture_output=True, text=True)\nprint(r.stdout, r.stderr)\n",
+                                  target_text="print('BUG')\n", expect_output="BUG")
+                self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "subprocess"), ev)
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_compiling_is_not_running_but_the_built_program_is(self):
+        build = ("import subprocess\nsubprocess.run(['cc', 't.c', '-o', 'prog'], check=True, "
+                 "env={'PATH': '/usr/bin:/bin'})\n")
+        source = '#include <stdio.h>\nint main(void) { puts("BUG"); return 0; }\n'
+        ev = self.run_poc(build + "print('BUG')\n", target_text=source, name="t.c", expect_output="BUG")
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+        ev = self.run_poc(build + "print(subprocess.run(['./prog'], capture_output=True, text=True).stdout)\n",
+                          target_text=source, name="t.c", expect_output="BUG")
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "subprocess"), ev)
 
     def test_a_poc_reusing_module_names_does_not_blind_the_check(self):
         ev = self.run_poc("import app\nos = sys = threading = None\napp.get_email(None)\n",
