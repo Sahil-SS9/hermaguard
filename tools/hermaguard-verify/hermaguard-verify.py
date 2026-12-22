@@ -23,9 +23,9 @@ Verdicts:
 
 "The target code ran" means: for a Python target, the function holding the
 finding's "line" was entered (any function when no line is given; the module
-when it has none), or the file was run as its own process. For other
-languages, the file was passed to a process the PoC started. Reading the file
-is not running it. This catches honest mistakes; it cannot stop a PoC written
+when it has none), or a process naming the file was started with subprocess.
+For other languages only the second applies. Reading the file is not running
+it. This catches honest mistakes; it cannot stop a PoC written
 to fake it.
 
 Sandbox hardening (stdlib only, per-run):
@@ -205,7 +205,7 @@ def _sandbox_limits(nproc_limit=None):
 # Runs inside the sandbox ahead of the PoC and leaves a note when the target runs.
 _WATCH = """
 def _watch(paths, lines, in_function, name, marker):
-    import os, sys, threading  # local, so the PoC cannot rebind them
+    import os, subprocess, sys, threading  # local, so the PoC cannot rebind them
     wanted, seen = None if lines is None else frozenset(lines), set()
     def note(kind):
         if kind not in seen:
@@ -222,13 +222,13 @@ def _watch(paths, lines, in_function, name, marker):
             note("executed")
             return None
         return trace
-    def audit(event, args):
-        if event in ("subprocess.Popen", "os.posix_spawn", "os.exec", "os.system"):
-            argv = args[0] if event == "os.system" else args[1]
-            parts = argv if isinstance(argv, (list, tuple)) else [argv]
-            if any(name in str(part) for part in parts):
-                note("subprocess")
-    sys.addaudithook(audit)
+    started = subprocess.Popen.__init__
+    def launch(self, args, *more, **options):
+        started(self, args, *more, **options)  # raises when it cannot start
+        parts = args if isinstance(args, (list, tuple)) else [args]
+        if any(name in str(part) for part in parts):
+            note("subprocess")
+    subprocess.Popen.__init__ = launch
     threading.settrace(trace)
     sys.settrace(trace)
 """

@@ -444,6 +444,11 @@ class TestTargetMustRun(unittest.TestCase):
                           "t.start(); t.join()\n", expect_output="TypeError", line=4)
         self.assertEqual(ev["verdict"], "VERIFIED", ev)
 
+    def test_a_process_that_never_started_does_not_count(self):
+        # app.py is not executable, so the launch itself fails
+        ev = self.run_poc("import subprocess\nsubprocess.run(['./app.py'])\n", expect_fail=True)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("UNVERIFIED", "no"), ev)
+
     def test_a_poc_reusing_module_names_does_not_blind_the_check(self):
         ev = self.run_poc("import app\nos = sys = threading = None\napp.get_email(None)\n",
                           expect_output="TypeError", line=5)
