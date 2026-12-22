@@ -477,6 +477,13 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
         self.assertEqual((r.state, r.exit_code), ("partial", 1), r.comment)
         self.assertNotIn("No issues found", r.comment)
 
+    def test_a_file_bandit_cannot_parse_is_not_a_clean_scan(self):
+        unread = {"results": [], "errors": [{"filename": "./a.py", "reason": "syntax error while parsing AST"}]}
+        r = self.run_case({"a.py": "x = 1\n"}, bandit_json=unread)
+        self.assertEqual((r.state, r.exit_code), ("partial", 1), r.comment)
+        self.assertIn("could not parse", r.comment)
+        self.assertNotIn("No issues found", r.comment)
+
     def test_result_is_not_clean_when_the_second_scan_is_missing(self):
         r = self.run_case({"a.py": "x = 1\n"}, scanner_mode="first_pass_only")
         self.assertEqual((r.state, r.exit_code), ("partial", 1), r.comment)

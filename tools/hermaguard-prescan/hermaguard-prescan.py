@@ -416,6 +416,18 @@ STRICT_FLAGS = {
 ISOLATE_FLAGS = {"ruff": ["--isolated"]}
 
 
+def _unparsed_files(tool: str, output: str) -> list:
+    """Files a tool says it could not parse. bandit skips these and still exits
+    cleanly, so without this the scan reads as complete."""
+    if tool != "bandit":
+        return []
+    try:
+        errors = json.loads(output).get("errors") or []
+        return sorted({os.path.basename(str(e.get("filename", "?"))) for e in errors})
+    except (ValueError, AttributeError):
+        return []
+
+
 def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False,
              isolate: bool = False) -> tuple[str | None, list]:
     """Run a single tool. Returns (None, [findings]) on success or (error_msg, []) on failure."""
@@ -461,6 +473,10 @@ def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False,
     except Exception as e:
         return f"{tool_def['name']} parse error: {e}", []
 
+    unread = _unparsed_files(tool_def["name"], result.stdout)
+    if unread:
+        # keep what was found in the files it did read
+        return f"{tool_def['name']} could not parse {', '.join(unread[:5])}", findings
     return None, findings
 
 
@@ -678,6 +694,7 @@ def run_prescan(files: list, restrict_tools: list | None = None,
                 note_skipped(f"{tool['name']} ({err})")
                 for f in g["files"]:
                     failures.setdefault(f, []).append(err)
+                all_findings.extend(findings)
                 continue
             note_run(tool["name"])
             all_findings.extend(findings)
