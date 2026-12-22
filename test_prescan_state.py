@@ -187,9 +187,9 @@ class UnreadableOutput(unittest.TestCase):
 
     mod = load()
 
-    def run_tool(self, name, stdout, returncode=0):
+    def run_tool(self, name, stdout, returncode=0, stderr=""):
         tool = {"name": name, "parse": f"_parse_{name}", "build_cmd": lambda files, tmp: [name, *files]}
-        done = subprocess.CompletedProcess([name], returncode, stdout, "")
+        done = subprocess.CompletedProcess([name], returncode, stdout, stderr)
         with mock.patch.object(self.mod, "find_tool", return_value="/bin/true"), \
                 mock.patch.object(self.mod.subprocess, "run", return_value=done):
             return self.mod.run_tool(tool, ["a.x"], "/tmp")
@@ -219,6 +219,27 @@ class UnreadableOutput(unittest.TestCase):
             [{"filePath": "/w/a.js", "messages": [{"fatal": True, "severity": 2, "message": "Parsing error"}]}]))
         self.assertIn("a.js", err)
 
+    def test_files_a_tool_left_out_are_unread(self):
+        for name, text in (("bandit", '{"results": [], "errors": [], "metrics": {"_totals": {}}}'),
+                           ("semgrep", '{"results": [], "errors": [], "paths": {"scanned": ["other.x"]}}'),
+                           ("eslint", "[]"),
+                           ("eslint", '[{"filePath": "a.x", "messages": [{"message": "File ignored because of x"}]}]')):
+            with self.subTest(tool=name, text=text):
+                err, _ = self.run_tool(name, text)
+                self.assertIn("a.x", err or "")
+        for name, text in (("bandit", '{"results": [], "errors": [], "metrics": {"././a.x": {}, "_totals": {}}}'),
+                           ("semgrep", '{"results": [], "errors": [], "paths": {"scanned": ["a.x"]}}')):
+            with self.subTest(tool=name, text=text):
+                self.assertEqual(self.run_tool(name, text), (None, []))
+
+    def test_file_ruff_could_not_lint_is_unread(self):
+        err, _ = self.run_tool("ruff", "[]", stderr="warning: Failed to lint a.x: stream did not contain valid UTF-8\n")
+        self.assertIn("a.x", err or "")
+
+    def test_bandit_is_told_not_to_exclude_folders(self):
+        cmd = self.mod.LANGUAGE_TOOLS[".py"][0]["build_cmd"](["CVS/a.py"], "/tmp")
+        self.assertEqual(cmd[cmd.index("--exclude") + 1], "")
+
     def test_findings_survive_when_the_fallback_semgrep_scan_is_incomplete(self):
         hit = {"tool": "semgrep", "rule_id": "r", "severity": "HIGH", "file": "a.go", "line": 1, "message": "m"}
         with tempfile.TemporaryDirectory() as d:
@@ -233,7 +254,7 @@ class UnreadableOutput(unittest.TestCase):
     def test_clean_output_is_still_clean(self):
         for name, text in (("bandit", '{"results": [], "errors": []}'), ("semgrep", '{"results": [], "errors": []}'),
                            ("gosec", '{"Issues": [], "Golang errors": {}}'), ("gosec", '{"Issues": null}'),
-                           ("eslint", '[{"filePath": "a.js", "messages": []}]'), ("ruff", "[]")):
+                           ("eslint", '[{"filePath": "a.x", "messages": []}]'), ("ruff", "[]")):
             with self.subTest(tool=name, text=text):
                 self.assertEqual(self.run_tool(name, text), (None, []))
 

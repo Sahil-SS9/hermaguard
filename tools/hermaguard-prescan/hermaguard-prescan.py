@@ -33,7 +33,9 @@ LANGUAGE_TOOLS = {
             "name": "bandit",
             "install_hint": "pip install bandit",
             "build_cmd": lambda files, tmpdir: [
-                "bandit", "-f", "json", "-q", *files
+                # bandit otherwise skips any path containing CVS, .tox and the
+                # like, without a word
+                "bandit", "-f", "json", "-q", "--exclude", "", *files
             ],
             "parse": "_parse_bandit",
         },
@@ -171,6 +173,8 @@ def _parse_bandit(output: str) -> list:
             "severity": sev,
             "file": r.get("filename", ""),
             "line": r.get("line_number", 0),
+            "end_line": max(r.get("line_range") or [r.get("line_number", 0)]),
+            "start_line": min(r.get("line_range") or [r.get("line_number", 0)]),
             "message": r.get("issue_text", ""),
             "category": "security",
         })
@@ -278,6 +282,7 @@ def _parse_semgrep(output: str) -> list:
             "severity": sev_norm,
             "file": r.get("path", ""),
             "line": r.get("start", {}).get("line", 0),
+            "end_line": r.get("end", {}).get("line", 0),
             "message": r.get("extra", {}).get("message", ""),
             "category": "security" if "owasp" in r.get("check_id", "").lower() else "quality",
         })
@@ -420,10 +425,16 @@ ISOLATE_FLAGS = {"ruff": ["--isolated"]}
 JSON_OUTPUT = {"bandit": dict, "semgrep": dict, "gosec": dict, "eslint": list}
 
 
-def _unread(tool: str, output: str) -> str | None:
+def _unread(tool: str, output: str, stderr: str = "", files: list = ()) -> str | None:
     """Why a cleanly finished run did not read everything, or None. These tools
     exit normally after skipping a file or part of one, which is not a clean
     result for it."""
+    def name_list(names):
+        return ", ".join(sorted({os.path.basename(str(n)) for n in names})[:5])
+
+    if tool == "ruff":
+        failed = re.findall(r"Failed to lint (.+?):", stderr)
+        return f"could not lint {name_list(failed)}" if failed else None
     if tool not in JSON_OUTPUT or (tool == "gosec" and not output.strip()):
         return None                       # gosec -quiet prints nothing when clean
     try:
@@ -432,17 +443,27 @@ def _unread(tool: str, output: str) -> str | None:
         return "gave output that is not JSON"
     if not isinstance(data, JSON_OUTPUT[tool]):
         return "gave output in an unexpected form"
+    looked_at = None                      # the files the tool says it opened
     if tool == "bandit":
         names = [e.get("filename") for e in data.get("errors") or []]
+        looked_at = data.get("metrics")
     elif tool == "semgrep":
         names = [e.get("path") or e.get("type") for e in data.get("errors") or []]
+        looked_at = (data.get("paths") or {}).get("scanned")
     elif tool == "gosec":
         names = list(data.get("Golang errors") or {})
     else:
         names = [f.get("filePath") for f in data if any(m.get("fatal") for m in f.get("messages", []))]
-    if not names:
-        return None
-    return "could not parse " + ", ".join(sorted({os.path.basename(str(n)) for n in names})[:5])
+        looked_at = [f.get("filePath", "") for f in data
+                     if not any(str(m.get("message", "")).startswith("File ignored") for m in f.get("messages", []))]
+    if names:
+        return "could not parse " + name_list(names)
+    if looked_at is not None:
+        seen = {os.path.realpath(p) for p in looked_at}
+        missed = [f for f in files if os.path.realpath(f) not in seen]
+        if missed:
+            return "left out " + name_list(missed)
+    return None
 
 
 def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False,
@@ -486,7 +507,7 @@ def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False,
     if parser is None:
         return f"{tool_def['name']} no parser registered ({parser_name})", []
     try:
-        unread = _unread(tool_def["name"], result.stdout)
+        unread = _unread(tool_def["name"], result.stdout, result.stderr, files)
         findings = parser(result.stdout.strip())
     except Exception as e:
         return f"{tool_def['name']} parse error: {e}", []
