@@ -8,6 +8,7 @@ Linters are stubs placed first on PATH, so results are deterministic.
 Hosted GitHub Actions is NOT exercised here: outputs, the step summary and the
 PR comment body are collected locally.
 """
+import importlib.util
 import json
 import os
 import shutil
@@ -84,6 +85,13 @@ print(json.dumps(results))
 EXTEND_RUFF_STUB = CONFIG_RUFF_STUB.replace(
     'for c in ("ruff.toml", "pyproject.toml")', 'for c in os.listdir(".") if os.path.isfile(c) and not c.endswith(".py")')
 assert EXTEND_RUFF_STUB != CONFIG_RUFF_STUB
+
+
+def load_action():
+    spec = importlib.util.spec_from_file_location("hg_action_markers", ACTION_DIR / "hg_action.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def tool_on_system(name):
@@ -513,6 +521,39 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
         self.commit_to_base({"a.py": old})
         r = self.run_case({"a.py": old + "x = 1\n"}, bandit_stub=MULTILINE_BANDIT_STUB)
         self.assertEqual(r.exit_code, 0, r.comment)
+
+    def test_words_and_comments_that_hide_nothing_do_not_count(self):
+        old = "import os\nos.system(input())  # nosec\n"
+        for extra in ("elapsed_nanoseconds = 0\n", "URL = 'x'  # noqa: E501\n", "# nosemgrep\nx = 1\n",
+                      "y = 2  # nosec\n", "# ruff: noqa\n"):
+            with self.subTest(extra=extra):
+                start = self.git("rev-parse", "HEAD").strip()
+                self.commit_to_base({"a.py": old})
+                r = self.run_case({"a.py": old + extra}, bandit_stub=NOSEC_BANDIT_STUB)
+                self.assertEqual(r.exit_code, 0, r.comment)
+                self.git("reset", "-q", "--hard", start)
+
+    def test_which_comments_reach_beyond_their_own_line(self):
+        act = load_action()
+        cases = (("eslint", "// eslint-disable-next-line no-undef", 9, 10), ("semgrep", "# nosemgrep", 9, 10),
+                 ("eslint", "/* eslint-disable */", 1, 10), ("eslint", "/* eslint no-undef: 0 */", 1, 10),
+                 ("eslint", "/* eslint-disable-next-line", 8, 10), ("ruff", "# ruff: noqa", 1, 10),
+                 ("ruff", "# flake8: noqa", 1, 10), ("gosec", "// #nosec G204", 5, 10))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "f")
+            for tool, comment, at, finding in cases:
+                with self.subTest(comment=comment):
+                    Path(path).write_text("\n" * (at - 1) + comment + "\n" + "\n" * 10)
+                    marks = {"a": act.new_markers(path, [at])}
+                    def new(t, line=finding):
+                        f = {"tool": t, "rule_id": "r", "file": "a", "line": line}
+                        return len(act.hidden_by_comments({"findings": []}, {"findings": [f]}, {"a": [at]}, marks)[0])
+                    self.assertEqual((new(tool), new("bandit")), (1, 0))
+            for text in ("a\rb # nosec\n", "a\u2028b\n"):
+                Path(path).write_bytes(text.encode())
+                self.assertEqual(act.new_markers(path, [1])["file"], ["*"])
+            Path(path).write_bytes(b"a = 1\r\nb = 2\r\n")
+            self.assertEqual(act.new_markers(path, [1, 2]), {})
 
     def test_new_link_to_a_file_with_suppressions_counts(self):
         self.commit_to_base({"payload.txt": "import os\nos.system(input())  # nosec\n"})

@@ -38,8 +38,17 @@ SCANNER_SETTINGS = ("*hermaguard-rules.yaml", "*hermaguard.yaml", "*ruff.toml", 
                     "*.bandit", "*.semgrepignore", "*.eslintrc*", "*eslint.config.*",
                     "*.gosec*", "*clippy.toml")
 HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", re.M)
-# Source comments that make a scanner skip something.
-MARKER = re.compile(r"nosec|noqa|nosem|eslint-disable|gosec:|ruff:", re.I)
+# Comments that hide findings away from their own line. One on a line of the
+# finding itself needs no pattern: that line was changed.
+FILE_MARKERS = {
+    "ruff": re.compile(r"#\s*(ruff|flake8)\s*:\s*(noqa|disable|ignore)\b", re.I),
+    "eslint": re.compile(r"eslint-disable(?!-(next-)?line)\b|(/\*|^)\s*(eslint|globals?|exported)\s"
+                         r"|/\*(?!.*\*/).*eslint-disable-next-line"),
+    "gosec": re.compile(r"#\s*nosec\b|\bgosec:disable\b"),      # covers the whole block that follows
+}
+ABOVE_MARKERS = {"semgrep": re.compile(r"\bnosem(grep)?\b", re.I),
+                 "eslint": re.compile(r"eslint-disable-next-line\b")}
+ODD_LINE_BREAK = re.compile("\r(?!\n)|[\u2028\u2029]")
 
 
 def parse_patterns(raw: str) -> list[str]:
@@ -138,16 +147,27 @@ def added_lines(base: str, head: str, old: str | None, path: str) -> list[int]:
     return lines
 
 
-def hides_findings(path: str, lines: list) -> bool:
-    """Whether a changed file gained a suppression marker, on whichever line. A
-    link counts too: its content, markers included, lives in another file."""
+def new_markers(path: str, lines: list) -> dict:
+    """Suppression comments on the added lines that reach beyond their own
+    statement: {"file": tools hidden from anywhere in the file, "above":
+    {tool: lines whose next line is hidden}}. A comment hides only its own tool's
+    findings. "*" means every tool, where line numbers cannot be relied on: a
+    link, whose content lives in another file, or unusual line breaks, which git
+    does not count."""
     if os.path.islink(path):
-        return True
+        return {"file": ["*"], "above": {}}
     try:
-        text = Path(path).read_text(encoding="utf-8", errors="replace").split("\n")
+        text = Path(path).read_bytes().decode("utf-8", "replace")
     except OSError:
-        return False
-    return any(MARKER.search(text[n - 1]) for n in lines if n <= len(text))
+        return {}
+    if ODD_LINE_BREAK.search(text):
+        return {"file": ["*"], "above": {}}
+    text = text.split("\n")
+    added = [(n, text[n - 1]) for n in lines if n <= len(text)]
+    whole = [tool for tool, marker in FILE_MARKERS.items() if any(marker.search(t) for _, t in added)]
+    above = {tool: found for tool, marker in ABOVE_MARKERS.items()
+             if (found := [n for n, t in added if marker.search(t)])}
+    return {"file": whole, "above": above} if whole or above else {}
 
 
 def ruff_table(rev: str, path: str):
@@ -264,7 +284,7 @@ def cmd_select(env) -> int:
     pairs = changed_names(base, scanned)
     old_name = {new: old for old, new in pairs}
     manifest["added_lines"] = {p: added_lines(base, scanned, old_name.get(p), p) for p in scan_list}
-    manifest["new_markers"] = [p for p, lines in manifest["added_lines"].items() if hides_findings(p, lines)]
+    manifest["new_markers"] = {p: new_markers(p, lines) for p, lines in manifest["added_lines"].items()}
     marker = work / "ruff_settings_changed"
     marker.unlink(missing_ok=True)
     extended, unsure = ruff_extended_files(scanned)
@@ -347,13 +367,14 @@ def repo_path(name) -> str:
     return os.path.relpath(os.path.realpath(str(name)), os.path.realpath(os.getcwd()))
 
 
-def hidden_by_comments(report: dict, strict: dict, added: dict, new_markers=()) -> tuple[list, list]:
+def hidden_by_comments(report: dict, strict: dict, added: dict, markers: dict | None = None) -> tuple[list, list]:
     """Findings only the comment-ignoring scan sees, split into those this change
     is responsible for and those that were hidden before it.
 
-    A marker can sit on any line of a statement, or at the top of a file, while
-    the finding is reported on another line. So the change is responsible when it
-    touched any line of the finding, or added a marker anywhere in the file."""
+    A marker can sit on any line of a statement, on the line above, or at the top
+    of a file, while the finding is reported on another line. So the change is
+    responsible when it touched any line of the finding, or added a marker that
+    reaches it."""
     def key(f):
         return (f.get("tool"), f.get("rule_id"), repo_path(f.get("file", "")), f.get("line"))
 
@@ -365,8 +386,12 @@ def hidden_by_comments(report: dict, strict: dict, added: dict, new_markers=()) 
             continue
         path = paths.get(repo_path(f.get("file", "")))
         line = f.get("line") or 0
-        touched = range(f.get("start_line") or line, max(f.get("end_line") or 0, line) + 1)
-        mine = path in new_markers or any(n in touched for n in added.get(path, []))
+        first, tool = f.get("start_line") or line, f.get("tool")
+        touched = range(first, max(f.get("end_line") or 0, line) + 1)
+        marks = (markers or {}).get(path) or {}
+        mine = (any(n in touched for n in added.get(path, []))
+                or any(t in ("*", tool) for t in marks.get("file", []))
+                or first - 1 in marks.get("above", {}).get(tool, []))
         (new if mine else old).append(f)
     return [dict(f, hidden_by_new_comment=True) for f in new], old
 
@@ -521,7 +546,7 @@ def cmd_report(env) -> int:
             reason = f"{reason}; {note}" if reason else note
         else:
             hidden_now, hidden_before = hidden_by_comments(report, strict, manifest.get("added_lines", {}),
-                                                           manifest.get("new_markers", []))
+                                                           manifest.get("new_markers", {}))
             findings += hidden_now
     counts = count_by_severity(findings)
     code, decision_text = decide(state, counts, block_on, prescan_enabled)
