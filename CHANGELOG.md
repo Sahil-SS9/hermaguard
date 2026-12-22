@@ -32,6 +32,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`VERIFIED` and `REFUTED` require that the target code ran.** A PoC that only
   raised the expected error, or only printed the file, was `VERIFIED`. Verifier records made by older
   versions are no longer admitted: re-run the PoC. New `--control` option.
+- **A traceback is never `REFUTED`.** A thread that crashed while the program
+  exited cleanly was called a likely false positive.
 - **A finding cannot skip the gate by leaving out its class.** `--check-report`
   fails a version 2 report whose findings have no recognisable class id.
 - **The process cap works on a busy desktop.** It counts tasks `/proc` does not
@@ -41,7 +43,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Suppression rules stay in one file.** A rule needs three dismissed findings
   for the same warning in the same file, not three clicks. `file_scope` matches
   whole path segments. Rules compiled earlier have no scope: compile them again.
-- **The sanitiser no longer overwrites same-named files,** and catches
+- **The sanitiser no longer overwrites same-named files,** or a source file when
+  the output folder is the source folder, and catches
   instructions after code and inside strings.
 - Skill text: reviewers read sanitised copies and report what they checked;
   added review lessons.
