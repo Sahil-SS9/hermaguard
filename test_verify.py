@@ -302,6 +302,36 @@ class TestSandboxProcessLimit(unittest.TestCase):
         finally:
             V._user_task_count = saved
 
+    def test_poc_survives_the_account_getting_busier_before_it_starts(self):
+        # Seen on a desktop: the task count rose by 200 within 0.2 seconds.
+        if V._user_task_count() is None:
+            self.skipTest("tasks cannot be counted on this platform")
+        stop, extra, real = threading.Event(), [], V._can_start_a_process
+
+        def then_get_busy(cap):
+            started = real(cap)
+            if started and not extra:
+                extra.extend(threading.Thread(target=stop.wait, daemon=True) for _ in range(150))
+                for thread in extra:
+                    thread.start()
+            return started
+
+        V._can_start_a_process = then_get_busy
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                poc = _write(d, "poc.py",
+                    "import threading\n"
+                    "t = threading.Thread(target=lambda: None)\n"
+                    "t.start(); t.join()\n"
+                    "print('THREAD-RAN')\n")
+                ev = V.run_poc(poc, None, expect_output="THREAD-RAN")
+            self.assertEqual(ev["verdict"], "VERIFIED", ev)
+        finally:
+            V._can_start_a_process = real
+            stop.set()
+            for thread in extra:
+                thread.join()
+
     def test_evidence_reports_the_limit_actually_applied(self):
         with tempfile.TemporaryDirectory() as d:
             poc = _write(d, "poc.py", "print('hello')\n")

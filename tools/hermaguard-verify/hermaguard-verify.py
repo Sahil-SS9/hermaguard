@@ -32,7 +32,7 @@ Sandbox hardening (stdlib only, per-run):
   - cwd: throwaway temp dir
   - env: empty (no credentials, no HOME leakage)
   - rlimits: CPU 10s, address space 512MB, file size 1MB, and a process cap of
-    64 above what the account already runs (the kernel counts every task of
+    256 above what the account already runs (the kernel counts every task of
     the user, so a fixed small cap would stop any PoC that starts a thread)
   - own process group; killed hard on timeout
   - stdout/stderr captured and truncated to 4KB each in the report
@@ -117,7 +117,9 @@ LIMIT_AS_BYTES = 512 * 1024 * 1024
 LIMIT_FSIZE_BYTES = 1024 * 1024
 # RLIMIT_NPROC counts every task (process or thread) of the USER, not of the
 # PoC. The cap is therefore the account's current task count plus this much.
-LIMIT_NPROC_HEADROOM = 64
+# A desktop account's count can rise by 200 within a fraction of a second, so
+# the spare room has to be larger than that. A fork bomb stays contained.
+LIMIT_NPROC_HEADROOM = 256
 # How far above the /proc count to look for the kernel's real count.
 _NPROC_UNLISTED_STEPS = (0, 16, 64, 128, 256, 512, 1024, 2048, 4096)
 _PROC = "/proc"
