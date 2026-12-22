@@ -318,7 +318,8 @@ python3 tools/hermaguard-verify/hermaguard-verify.py \
 function holding the finding's `line`, or run the file as its own process. A
 PoC that only raises the expected error, re-implements the logic, or reads the
 source gets UNVERIFIED, whatever it prints. Give `line` in `--finding` so the
-right function is checked.
+right function is checked. Where you have a fixed or base copy of the file, add
+`--control <path>`: the signal must not appear on it.
 
 The verdict (VERIFIED / REFUTED / UNVERIFIED) comes from EXECUTION EVIDENCE —
 subprocess exit code and output — never from model self-report. The `--json`

@@ -17,9 +17,9 @@ Verdicts:
               flags, both) and, when a target is given, the target code ran.
   REFUTED     The target code ran, the PoC finished cleanly and the expected
               signal was absent. The finding is likely a false positive.
-  UNVERIFIED  PoC could not run (timeout, crash-before-signal, missing file)
-              or never ran the target code. Honest label — never silently
-              upgraded.
+  UNVERIFIED  PoC could not run (timeout, crash-before-signal, missing file),
+              never ran the target code, or the signal also appears on the
+              --control copy. Honest label — never silently upgraded.
 
 "The target code ran" means: for a Python target, the function holding the
 finding's "line" was entered (any function when no line is given; the module
@@ -41,7 +41,7 @@ Usage:
     hermaguard-verify.py --poc poc.py --target src/app.py
         --finding '{"id":"HG-1","classes":["CWE-476"],"file":"src/app.py"}'
         --revision <commit> [--expect-fail] [--expect-output 'TypeError']
-        [--json record.json]
+        [--control fixed/app.py] [--json record.json]
         Writes a verification RECORD bound by content hash to the finding id,
         the reviewed revision, the target path and its content digest, the PoC
         digest and the expected result. Stored output is redacted first.
@@ -264,8 +264,23 @@ def _cited_lines(target_path: str, line) -> tuple:
 
 def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
             expect_output: str | None = None, timeout: int = 30,
-            line: int | None = None) -> dict:
-    """Run the PoC in the sandbox and return the evidence dict."""
+            line: int | None = None, control_path: str | None = None) -> dict:
+    """Run the PoC in the sandbox and return the evidence dict. With a control
+    (a fixed or base copy of the target) a VERIFIED signal must not appear on it."""
+    evidence = _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line)
+    if control_path and target_path and evidence["verdict"] == VERIFIED:
+        with tempfile.TemporaryDirectory(prefix="hermaguard-control-") as d:
+            copy = shutil.copy(control_path, os.path.join(d, os.path.basename(target_path)))
+            control = _run_once(poc_path, copy, expect_fail, expect_output, timeout, None)
+        evidence["control_verdict"] = control["verdict"]
+        if control["verdict"] != REFUTED:
+            evidence["verdict"] = UNVERIFIED
+            evidence["signal"] = ("the control copy did not run cleanly without the signal "
+                                  f"(it gave {control['verdict']}) — nothing proven")
+    return evidence
+
+
+def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line) -> dict:
     tmpdir = tempfile.mkdtemp(prefix="hermaguard-verify-")
     nproc_limit = _nproc_limit()
     try:
@@ -431,7 +446,7 @@ def record_digest(record: dict) -> str:
 
 
 def build_record(finding: dict, evidence: dict, *, poc_path, target_path=None, revision=None,
-                 symbol=None, expect_fail=False, expect_output=None) -> dict:
+                 symbol=None, expect_fail=False, expect_output=None, control_path=None) -> dict:
     """Assemble the bindable record for one PoC run (redacted, then hashed)."""
     evidence = dict(evidence)
     for key in ("stdout", "stderr"):
@@ -448,6 +463,7 @@ def build_record(finding: dict, evidence: dict, *, poc_path, target_path=None, r
         "poc_path": os.path.basename(poc_path) if poc_path else None,
         "poc_sha256": sha256_file(poc_path) if poc_path and os.path.isfile(poc_path) else None,
         "expected": {"expect_fail": bool(expect_fail), "expect_output": expect_output},
+        "control_sha256": sha256_file(control_path) if control_path and os.path.isfile(control_path) else None,
     }
     record = {
         "tool": "hermaguard-verify",
@@ -637,6 +653,7 @@ def main():
                         "including an unrelated crash; add --expect-output to require the fault's own text")
     p.add_argument("--expect-output", help="Regex the PoC output must match (e.g. 'TypeError'). "
                                            "With --expect-fail, both must happen")
+    p.add_argument("--control", help="Fixed or base copy of the target; the signal must not appear on it")
     p.add_argument("--timeout", type=int, default=30, help="Wall-clock kill limit (s)")
     p.add_argument("--json", dest="json_out", help="Write the evidence JSON to this path")
     p.add_argument("--check-report", help="Report JSON to enforce forced-verification policy on")
@@ -671,10 +688,10 @@ def main():
 
     finding = json.loads(args.finding) if args.finding else {}
     evidence = run_poc(args.poc, args.target, args.expect_fail, args.expect_output, args.timeout,
-                       line=finding.get("line"))
+                       line=finding.get("line"), control_path=args.control)
     out = build_record(finding, evidence, poc_path=args.poc, target_path=args.target,
                        revision=args.revision, symbol=args.symbol, expect_fail=args.expect_fail,
-                       expect_output=args.expect_output)
+                       expect_output=args.expect_output, control_path=args.control)
     evidence = out["verification"]
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(out, indent=2))

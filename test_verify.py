@@ -389,6 +389,9 @@ class TestTargetMustRun(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             target = _write(d, name, self.APP if target_text is None else target_text)
             poc = _write(d, "poc.py", poc_text)
+            control = kwargs.pop("control", None)
+            if control is not None:
+                kwargs["control_path"] = _write(d, "control_copy", control)
             return V.run_poc(poc, target, **kwargs)
 
     def test_invented_error_is_not_verified(self):
@@ -443,6 +446,17 @@ class TestTargetMustRun(unittest.TestCase):
                           "print(subprocess.run(['/bin/sh', 't.sh'], capture_output=True, text=True).stdout)\n",
                           target_text="echo BUG\n", name="t.sh", expect_output="BUG")
         self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
+    def test_signal_that_also_appears_on_the_control_is_not_verified(self):
+        poc = "import app\napp.get_email([1])\nraise TypeError('always')\n"
+        ev = self.run_poc(poc, expect_output="TypeError", control=self.APP)
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+        self.assertEqual(ev["control_verdict"], "VERIFIED")
+
+    def test_signal_absent_on_the_control_stays_verified(self):
+        fixed = self.APP.replace("return row[0]", "return row[0] if row else ''")
+        ev = self.run_poc("import app\napp.get_email(None)\n", expect_output="TypeError", control=fixed)
+        self.assertEqual((ev["verdict"], ev["control_verdict"]), ("VERIFIED", "REFUTED"), ev)
 
     def test_gate_rejects_a_record_that_does_not_show_the_code_ran(self):
         with tempfile.TemporaryDirectory() as d:
