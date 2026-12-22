@@ -109,6 +109,8 @@ LIMIT_FSIZE_BYTES = 1024 * 1024
 # RLIMIT_NPROC counts every task (process or thread) of the USER, not of the
 # PoC. The cap is therefore the account's current task count plus this much.
 LIMIT_NPROC_HEADROOM = 64
+# How far above the /proc count to look for the kernel's real count.
+_NPROC_UNLISTED_STEPS = (0, 16, 64, 128, 256, 512, 1024, 2048, 4096)
 _PROC = "/proc"
 
 
@@ -141,18 +143,40 @@ def _user_task_count():
     return total or None
 
 
+def _can_start_a_process(cap: int) -> bool:
+    """True when a fresh process limited to `cap` tasks can still fork once."""
+    probe = "import os\npid = os.fork()\nif pid == 0: os._exit(0)\nos.waitpid(pid, 0)"
+    try:
+        return subprocess.run(
+            [sys.executable, "-I", "-S", "-c", probe], env={}, capture_output=True, timeout=10,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NPROC, (cap, cap)),
+        ).returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def _nproc_limit():
     """The process cap to apply, or None for no cap. A cap that cannot be
     placed above the account's own load is not applied: guessing would either
-    stop honest PoCs or contain nothing."""
+    stop honest PoCs or contain nothing.
+
+    /proc can list fewer tasks than the kernel charges to the user, so the
+    listed count is only a starting point: raise it until a process really can
+    start, then add the headroom."""
     if not (_HAS_RESOURCE and _POSIX):
         return None
     running = _user_task_count()
     if running is None:
         return None
-    limit = running + LIMIT_NPROC_HEADROOM
     hard = resource.getrlimit(resource.RLIMIT_NPROC)[1]
-    return limit if hard == resource.RLIM_INFINITY else min(limit, hard)
+    for unlisted in _NPROC_UNLISTED_STEPS:
+        floor = running + unlisted
+        if hard != resource.RLIM_INFINITY and floor > hard:
+            break
+        if _can_start_a_process(floor):
+            limit = floor + LIMIT_NPROC_HEADROOM
+            return limit if hard == resource.RLIM_INFINITY else min(limit, hard)
+    return None
 
 
 def _sandbox_limits(nproc_limit=None):

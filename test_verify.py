@@ -279,6 +279,28 @@ class TestSandboxProcessLimit(unittest.TestCase):
             self.assertGreater(made, 0)     # a PoC may start processes...
             self.assertLess(made, 600)      # ...but cannot take the machine down
 
+    def test_poc_runs_when_the_kernel_counts_more_tasks_than_proc_lists(self):
+        # A desktop session can be charged for tasks that /proc does not list.
+        # A cap of "listed + headroom" is then already exceeded, so every PoC
+        # that starts a thread or process fails and reads as UNVERIFIED.
+        listed = V._user_task_count()
+        if listed is None:
+            self.skipTest("tasks cannot be counted on this platform")
+        saved = V._user_task_count
+        V._user_task_count = lambda: listed - 200
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                poc = _write(d, "poc.py",
+                    "import threading\n"
+                    "t = threading.Thread(target=lambda: None)\n"
+                    "t.start(); t.join()\n"
+                    "print('THREAD-RAN')\n")
+                ev = V.run_poc(poc, None, expect_output="THREAD-RAN")
+            self.assertEqual(ev["verdict"], "VERIFIED", ev)
+            self.assertIsNotNone(ev["sandbox"]["rlimits"]["nproc"], "a cap must still apply")
+        finally:
+            V._user_task_count = saved
+
     def test_evidence_reports_the_limit_actually_applied(self):
         with tempfile.TemporaryDirectory() as d:
             poc = _write(d, "poc.py", "print('hello')\n")
