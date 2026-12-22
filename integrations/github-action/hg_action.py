@@ -437,7 +437,7 @@ def render_comment(*, state, reason, manifest, report, findings, hidden_before, 
                 continue
             lines.append(f"### {sev} ({len(items)})")
             for f in items[:PER_SEVERITY_CAP]:
-                lines.append(f"- `{safe(f.get('file', '?'), 120)}:{safe(f.get('line', '?'), 10)}` - "
+                lines.append(f"- `{safe(repo_path(f.get('file', '?')), 120)}:{safe(f.get('line', '?'), 10)}` - "
                              f"**{safe(f.get('tool', '?'), 30)}** {safe(f.get('message', ''))}"
                              + (" _(hidden by a comment or setting, on a line this change adds)_"
                                 if f.get("hidden_by_new_comment") else ""))

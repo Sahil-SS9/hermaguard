@@ -476,6 +476,11 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
                 self.assertIn(edited, r.comment)
                 self.git("reset", "-q", "--hard", start)
 
+    def test_comment_does_not_show_where_the_runner_keeps_the_checkout(self):
+        r = self.run_case({"a.py": self.VULN}, ruff_stub=CONFIG_RUFF_STUB)   # reports absolute paths
+        self.assertIn("`a.py:2`", r.comment)
+        self.assertNotIn(str(self.repo), r.comment)
+
     def test_extended_settings_left_alone_still_apply(self):
         self.commit_to_base({"ruff.toml": 'extend = "lint-base.toml"\n',
                              "lint-base.toml": '[lint.per-file-ignores]\n"a.py" = ["ALL"]\n'})
