@@ -12,7 +12,10 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   checkout. Rules now come from the base branch.
 - **Security:** `# nosec`, `# noqa`, `nosemgrep` or `eslint-disable` added by a
   pull request removed findings. A second pass ignores them and counts what was
-  hidden on changed lines.
+  hidden in code the change touched, or in a file where it added such a comment.
+- **Security:** bandit silently skipped any path containing `CVS`, `.tox` and
+  similar, such as `CVSS/score.py`. A file any scanner leaves out now makes the
+  scan `partial`.
 - **Security:** a `ruff.toml` or `[tool.ruff]` edit could silence ruff. The
   second pass then runs ruff without the repository's settings. This covers
   files those settings pull in with `extend`, whatever their name.
@@ -34,6 +37,9 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   versions are no longer admitted: re-run the PoC. New `--control` option.
 - **A traceback is never `REFUTED`.** A thread that crashed while the program
   exited cleanly was called a likely false positive.
+- **Non-Python targets:** only a launch can be seen, so `VERIFIED` needs
+  `--expect-output` and `REFUTED` is never given. They run without the memory cap,
+  which stopped node and ASan from starting.
 - **A finding cannot skip the gate by leaving out its class.** `--check-report`
   fails a version 2 report whose findings have no recognisable class id.
 - **The process cap works on a busy desktop.** It counts tasks `/proc` does not
