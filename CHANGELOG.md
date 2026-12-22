@@ -6,6 +6,34 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed - a change could switch off the check reviewing it
+
+- **Security:** the Action loaded `hermaguard-rules.yaml` from the pull request
+  checkout. Rules now come from the base branch.
+- **Security:** `# nosec`, `# noqa`, `nosemgrep` or `eslint-disable` added by a
+  pull request removed findings. A second pass ignores them and counts what was
+  hidden on changed lines.
+- **Security:** a `ruff.toml` or `[tool.ruff]` edit could silence ruff. The
+  second pass then runs ruff without the repository's settings.
+- New pre-scan options: `--ignore-inline-suppressions`, `--ignore-repo-settings`.
+
+### Fixed - verdicts and feedback that said more than was shown
+
+- **`VERIFIED` and `REFUTED` require that the target code ran.** A PoC that only
+  raised the expected error was `VERIFIED`. Verifier records made by older
+  versions are no longer admitted: re-run the PoC. New `--control` option.
+- **The process cap works on a busy desktop.** It counts tasks `/proc` does not
+  list, and leaves 256 spare.
+- **A later run no longer overwrites earlier findings.** Repeated ids are stored
+  as `<run_id>/<id>`; `accept_finding` takes an optional `run_id`.
+- **Suppression rules stay in one file.** A rule needs three dismissed findings
+  for the same warning in the same file, not three clicks. `file_scope` matches
+  whole path segments. Rules compiled earlier have no scope: compile them again.
+- **The sanitiser no longer overwrites same-named files,** and catches
+  instructions after code and inside strings.
+- Skill text: reviewers read sanitised copies and report what they checked;
+  added review lessons.
+
 ### Fixed - verifier verdicts on busy machines and on crashes
 
 - **A PoC that starts a thread or a process can run.** The sandbox capped the
