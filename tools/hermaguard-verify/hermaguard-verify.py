@@ -111,6 +111,9 @@ FORCED_VERIFICATION_CLASSES = [
     "CWE-416",        # use-after-free — lifetime reasoning
 ]
 
+# A class id the gate can recognise: a CWE number or one of HermaGuard's own.
+_CLASS_ID = re.compile(r"CWE-\d+|HG-[A-Z]+(-[A-Z]+)*")
+
 MAX_OUTPUT_BYTES = 4096
 LIMIT_CPU_SECONDS = 10
 LIMIT_AS_BYTES = 512 * 1024 * 1024
@@ -600,10 +603,29 @@ def check_report_policy(report: dict, forced_classes: list | None = None, *, evi
         errors.append("legacy report: VERIFIED labels are not checked against records, and this gate requires it")
     violations, findings_out = [], []
     checked = 0
-    for f in report.get("findings", []):
+    reported = report.get("findings", [])
+    if not isinstance(reported, list):
+        errors.append("`findings` must be a list")
+        reported = []
+    for i, f in enumerate(reported):
         if not isinstance(f, dict):
+            if not legacy:
+                errors.append(f"findings[{i}] is not an object")
             continue
-        classes = set(f.get("classes") or [])
+        named = f.get("classes")
+        named = named if isinstance(named, list) else []
+        classes = {c for c in named if isinstance(c, str)}
+        # The gate picks findings by class, so one without a class it can
+        # recognise would otherwise skip the check in silence.
+        if not legacy and not (named and all(isinstance(c, str) and _CLASS_ID.fullmatch(c) for c in named)):
+            violations.append({
+                "finding_id": f.get("id", "?"), "classes": sorted(classes),
+                "verification_verdict": (f.get("verification") or {}).get("verdict", "MISSING"),
+                "required": "a class id", "status": "unclassified",
+                "detail": "`classes` must list class ids such as CWE-89 or HG-ASYNC",
+                "effective_verdict": UNVERIFIED,
+            })
+            continue
         if not classes & forced:
             continue
         checked += 1
@@ -681,7 +703,7 @@ def main():
         for e in result["errors"]:
             print(f"  error: {e}")
         for v in result["violations"]:
-            print(f"  violation: {v['finding_id']} ({', '.join(v['classes'])}) is "
+            print(f"  violation: {v['finding_id']} ({', '.join(v['classes']) or 'no class'}) is "
                   f"{v['effective_verdict']} [{v['status']}]: {v['detail']}")
         return 0 if result["ok"] else 1
 

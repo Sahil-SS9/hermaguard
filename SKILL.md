@@ -388,8 +388,8 @@ records, not someone who can rewrite a record and its hash.
 - A probe that never ran looks like a clean result. Include one case that must
   succeed, and read the recorded output before trusting a verdict.
 - `--check-report` needs `--evidence-dir` when the records are not beside the
-  report; each `verification.record` is a path relative to it. A finding with no
-  `classes` skips forced verification, so give every finding at least one.
+  report; each `verification.record` is a path relative to it. A finding whose
+  `classes` is missing or is not a real class id (`CWE-89`, `HG-ASYNC`) fails it.
 - In the report, an observation's `scope` is a list of changed files
   (`path` or `path::symbol`), relative to the repository root.
 

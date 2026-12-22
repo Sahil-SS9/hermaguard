@@ -29,6 +29,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`VERIFIED` and `REFUTED` require that the target code ran.** A PoC that only
   raised the expected error was `VERIFIED`. Verifier records made by older
   versions are no longer admitted: re-run the PoC. New `--control` option.
+- **A finding cannot skip the gate by leaving out its class.** `--check-report`
+  fails a version 2 report whose findings have no recognisable class id.
 - **The process cap works on a busy desktop.** It counts tasks `/proc` does not
   list, and leaves 256 spare.
 - **A later run no longer overwrites earlier findings.** Repeated ids are stored

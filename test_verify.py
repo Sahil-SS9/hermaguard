@@ -510,5 +510,34 @@ class TestTargetMustRun(unittest.TestCase):
         self.assertIn("target code ran", result["violations"][0]["detail"])
 
 
+class TestFindingsCannotSkipTheGate(unittest.TestCase):
+    """A finding is only checked by class, so a missing class must not be a way out."""
+
+    def check(self, *findings, **report):
+        body = {"report_version": 2, "revision": "r1", "findings": list(findings)}
+        body.update(report)
+        return V.check_report_policy(body)
+
+    def test_finding_without_a_usable_class_fails(self):
+        for classes in (None, [], "CWE-362", ["race"], [""], [362], ["CWE-79", "race"]):
+            with self.subTest(classes=classes):
+                r = self.check({"id": "HG-1", "severity": "HIGH", "classes": classes})
+                self.assertFalse(r["ok"], r)
+                self.assertEqual(r["violations"][0]["status"], "unclassified")
+
+    def test_finding_with_a_class_outside_the_hard_ones_passes(self):
+        for name in ("CWE-79", "HG-STATE", "CWE-1333"):
+            with self.subTest(name=name):
+                self.assertTrue(self.check({"id": "HG-1", "classes": [name]})["ok"])
+
+    def test_malformed_findings_fail(self):
+        self.assertFalse(self.check("not an object")["ok"])
+        self.assertFalse(self.check(findings=None)["ok"])
+        self.assertFalse(self.check(findings={"HG-1": {}})["ok"])
+
+    def test_no_findings_is_still_a_valid_report(self):
+        self.assertTrue(self.check()["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()
