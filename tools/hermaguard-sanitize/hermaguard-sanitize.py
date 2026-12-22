@@ -174,16 +174,34 @@ def _neutralize_line(line: str, hits: list, manifest: list, lineno: int, decoy: 
     return line
 
 
+def _copy_path(outdir: str, path: str) -> str:
+    """Where the review copy of `path` goes: the same relative path under
+    `outdir`, so files with the same name stay apart. Paths outside the current
+    folder go under _outside/."""
+    try:
+        rel = os.path.relpath(path)
+    except ValueError:          # another drive on Windows
+        rel = os.pardir
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+        tail = os.path.splitdrive(os.path.abspath(path))[1]
+        rel = os.path.join("_outside", tail.lstrip(os.sep))
+    if rel == "sanitize-manifest.json":
+        rel = os.path.join("_files", rel)
+    return os.path.join(outdir, rel)
+
+
 def sanitize_files(files: list, outdir: str) -> dict:
     """Sanitize each file; write sanitized copies + manifest JSON."""
     os.makedirs(outdir, exist_ok=True)
     all_manifest = []
     written = []
+    skipped = []
     for f in files:
         p = Path(f)
         try:
             text = p.read_text(errors="replace")
         except OSError:
+            skipped.append(f)
             continue
         lang = p.suffix.lstrip(".")
         sanitized, manifest = sanitize_text(text, lang)
@@ -191,7 +209,8 @@ def sanitize_files(files: list, outdir: str) -> dict:
             e["file"] = str(p)
         all_manifest.extend(manifest)
         # write sanitized copy
-        out_path = os.path.join(outdir, p.name)
+        out_path = _copy_path(outdir, f)
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
         Path(out_path).write_text(sanitized)
         written.append({"original": str(p), "sanitized": out_path,
                         "neutralized": len(manifest)})
@@ -199,11 +218,12 @@ def sanitize_files(files: list, outdir: str) -> dict:
     Path(manifest_path).write_text(json.dumps({
         "tool": "hermaguard-sanitize", "version": VERSION,
         "files": written,
+        "skipped": skipped,
         "entries": all_manifest,
         "stats": {"files": len(written), "neutralized": len(all_manifest),
                   "by_label": {}},
     }, indent=2))
-    return {"files": written, "entries": all_manifest,
+    return {"files": written, "skipped": skipped, "entries": all_manifest,
             "stats": {"files": len(written), "neutralized": len(all_manifest)}}
 
 
@@ -218,6 +238,8 @@ def main():
     out = sanitize_files(files, args.outdir)
     print(f"sanitize: {out['stats']['files']} files, {out['stats']['neutralized']} "
           f"instruction-shaped/decoy items neutralized → {args.outdir}/sanitize-manifest.json")
+    if out["skipped"]:
+        print(f"sanitize: NOT COPIED (unreadable): {', '.join(out['skipped'])}")
     return 0
 
 

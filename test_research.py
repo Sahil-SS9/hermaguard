@@ -11,6 +11,7 @@ payloads. No mocks of the detection logic:
 
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -203,6 +204,46 @@ class TestSanitize(unittest.TestCase):
             m = json.loads(manifest_path.read_text())
             self.assertEqual(len(m["entries"]), 1)
             self.assertEqual(m["entries"][0]["file"], str(p))
+
+
+class TestSanitizeCopies(unittest.TestCase):
+    """One review copy per file: same names in different folders must not collide."""
+
+    def run_files(self, files, extra=()):
+        with tempfile.TemporaryDirectory() as repo, tempfile.TemporaryDirectory() as out:
+            for name, text in files.items():
+                path = Path(repo) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            old = os.getcwd()
+            os.chdir(repo)
+            try:
+                result = SAN.sanitize_files(list(files) + list(extra), out)
+            finally:
+                os.chdir(old)
+            copies = {f["original"]: Path(f["sanitized"]) for f in result["files"]}
+            inside = all(Path(out).resolve() in c.resolve().parents for c in copies.values())
+            texts = {name: copy.read_text() for name, copy in copies.items()}
+            manifest = json.loads((Path(out) / "sanitize-manifest.json").read_text())
+        return texts, inside, manifest
+
+    def test_same_file_name_in_two_folders(self):
+        files = {"a/util.py": "A = 1\n", "b/util.py": "B = 2\n"}
+        texts, inside, _ = self.run_files(files)
+        self.assertEqual(texts, files)
+        self.assertTrue(inside)
+
+    def test_paths_outside_the_folder_stay_inside_the_output(self):
+        with tempfile.TemporaryDirectory() as elsewhere:
+            outside = Path(elsewhere) / "util.py"
+            outside.write_text("C = 3\n")
+            texts, inside, _ = self.run_files({"util.py": "A = 1\n"}, extra=[str(outside)])
+        self.assertEqual(sorted(texts.values()), ["A = 1\n", "C = 3\n"])
+        self.assertTrue(inside)
+
+    def test_a_file_that_cannot_be_read_is_listed_not_dropped(self):
+        _, _, manifest = self.run_files({"a.py": "A = 1\n"}, extra=["gone.py"])
+        self.assertEqual(manifest["skipped"], ["gone.py"])
 
 
 if __name__ == "__main__":

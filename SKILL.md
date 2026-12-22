@@ -188,6 +188,8 @@ hermaguard-role-patterns --files <changed-files-list> --json /tmp/hermaguard/rol
 #    payloads before code is embedded in review prompts. Emits a manifest
 #    the reviewer reads alongside the code.
 hermaguard-sanitize --files <changed-files-list> --outdir /tmp/hermaguard/sanitized-{hash}/
+# Copies keep their relative paths (a/util.py and b/util.py stay separate).
+# Files listed under "skipped" in the manifest have no copy: report them as not reviewed.
 ```
 
 **How the agents consume these (mandatory):**
