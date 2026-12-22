@@ -27,7 +27,6 @@ BANDIT_STUB = ('#!/bin/sh\nif [ -n "$HG_STUB_BANDIT_JSON" ]; then cat "$HG_STUB_
 
 SCANNER_MODES = ("real", "absent", "no_report", "garbage", "fixed")
 
-
 def tool_on_system(name):
     return any(os.path.isfile(f"{d}/{name}") for d in ("/usr/bin", "/usr/local/bin"))
 
@@ -320,6 +319,41 @@ class ResultStates(ActionHarness):
         for dead in ("comment_mode", "min_severity", "hermaguard_args"):
             self.assertNotIn(dead, text)
 
+
+class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
+    """The change under review must not be able to hide its own findings."""
+
+    VULN = "import os\nos.system(input())\n"
+    RULES = '- rule_id: X\n  pattern: "shell injection"\n'
+
+    def commit_to_base(self, files):
+        for name, content in files.items():
+            (self.repo / name).write_text(content)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "already on the base branch")
+
+    def high(self, filename="a.py", line=2):
+        return {"results": [{"test_id": "B605", "issue_severity": "HIGH", "filename": filename,
+                             "line_number": line, "issue_text": "shell injection"}]}
+
+    def test_rules_file_added_by_the_change_hides_nothing(self):
+        for name in ("hermaguard-rules.yaml", ".kensei/hermaguard-rules.yaml"):
+            with self.subTest(name=name):
+                r = self.run_case({"a.py": self.VULN + f"# {name}\n", name: self.RULES},
+                                  bandit_json=self.high())
+                self.assertEqual(r.exit_code, 1, r.comment)
+                self.assertIn("shell injection", r.comment)
+                self.assertIn("edits scanner settings", r.comment)
+                shutil.rmtree(self.repo / ".kensei", ignore_errors=True)
+                (self.repo / "hermaguard-rules.yaml").unlink(missing_ok=True)
+                self.git("add", "-A")
+                self.git("commit", "-q", "--allow-empty", "-m", "reset")
+
+    def test_rules_already_on_the_base_still_apply_and_are_counted(self):
+        self.commit_to_base({"hermaguard-rules.yaml": self.RULES})
+        r = self.run_case({"a.py": self.VULN}, bandit_json=self.high())
+        self.assertEqual(r.exit_code, 0, r.comment)
+        self.assertIn("Suppressed by rules from the base revision | 1", r.comment)
 
 if __name__ == "__main__":
     unittest.main()

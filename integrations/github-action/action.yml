@@ -65,8 +65,11 @@ runs:
         # A scanner failure is recorded and reported, not hidden: the report step
         # turns a missing or invalid report into the `unavailable` state.
         set +e
+        # Suppression rules come from the base revision (written by `select`);
+        # without that file no rules apply, whatever the checkout contains.
         python3 "$GITHUB_ACTION_PATH/../../tools/hermaguard-prescan/hermaguard-prescan.py" \
           --files-from "$RUNNER_TEMP/hermaguard/files.list" \
+          --rules "$RUNNER_TEMP/hermaguard/rules.yaml" \
           --output "$RUNNER_TEMP/hermaguard/prescan.json" \
           >"$RUNNER_TEMP/hermaguard/scan.log" 2>&1
         echo "$?" >"$RUNNER_TEMP/hermaguard/scan_exit"

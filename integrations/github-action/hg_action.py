@@ -29,6 +29,14 @@ from pathlib import Path
 SCANNABLE_EXTS = {".py", ".ts", ".tsx", ".js", ".go", ".rs", ".java"}
 ZERO_SHA = "0" * 40
 
+# Suppression rules are read from the base revision, never from the change.
+RULES_PATHS = (".kensei/hermaguard-rules.yaml", "hermaguard-rules.yaml")
+# Files that can change what a scanner reports. A change that edits one is
+# called out in the comment for a person to check.
+SCANNER_SETTINGS = ("*hermaguard-rules.yaml", "*hermaguard.yaml", "*ruff.toml", "*pyproject.toml",
+                    "*.bandit", "*.semgrepignore", "*.eslintrc*", "*eslint.config.*",
+                    "*.gosec*", "*clippy.toml")
+
 
 def parse_patterns(raw: str) -> list[str]:
     """Skip patterns may be separated by newlines or commas (a literal
@@ -76,6 +84,42 @@ def git_changed(base: str, head: str) -> list[str]:
             for n in proc.stdout.split(b"\0") if n]
 
 
+def git_output(*args: str) -> bytes | None:
+    """Raw stdout of a git command, or None when it fails."""
+    proc = subprocess.run(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def rules_from_base(base: str, target: Path) -> str | None:
+    """Copy the base revision's suppression rules to `target`. Returns the path
+    they came from, or None (and no file) when the base has no rules."""
+    target.unlink(missing_ok=True)
+    for candidate in RULES_PATHS:
+        content = git_output("show", f"{base}:{candidate}")
+        if content is not None:
+            target.write_bytes(content)
+            return candidate
+    return None
+
+
+def changed_names(base: str, head: str) -> list[tuple[str | None, str]]:
+    """(old path or None, path) for every changed file, renames paired."""
+    raw = git_output("diff", "-z", "-M", "--name-status", base, head, "--")
+    if raw is None:
+        raise RuntimeError("git diff --name-status failed")
+    fields = [f.decode("utf-8", "surrogateescape") for f in raw.split(b"\0") if f]
+    pairs, i = [], 0
+    while i < len(fields):
+        status = fields[i]
+        if status[:1] in ("R", "C"):
+            pairs.append((fields[i + 1], fields[i + 2]))
+            i += 3
+        else:
+            pairs.append((None, fields[i + 1]))
+            i += 2
+    return pairs
+
+
 def classify(changed: list[str], patterns: list[str], max_files: int) -> dict:
     in_scope, skipped_pattern, not_scannable = [], [], []
     for path in changed:
@@ -118,6 +162,11 @@ def cmd_select(env) -> int:
     manifest["base"], manifest["head"] = base, head
 
     scan_list = [] if manifest["over_cap"] else manifest["in_scope"]
+    manifest["rules_source"] = rules_from_base(base, work / "rules.yaml")
+    pairs = changed_names(base, head)
+    manifest["settings_edited"] = sorted({
+        p for pair in pairs for p in pair
+        if p and any(fnmatch.fnmatchcase(p, pat) for pat in SCANNER_SETTINGS)})
     (work / "files.list").write_bytes(
         b"\0".join(p.encode("utf-8", "surrogateescape") for p in scan_list))
     (work / "manifest.json").write_text(
@@ -238,9 +287,15 @@ def render_comment(*, state, reason, manifest, report, counts, decision_text, to
         f"| Tools skipped | {safe('; '.join(stats.get('tools_skipped', [])) or 'none', 240)} |",
         f"| Result state | `{state}` |",
     ]
+    if stats.get("suppressed_findings"):
+        lines.append(f"| Suppressed by rules from the base revision | {int(stats['suppressed_findings'])} |")
     if tool_exit not in (None, ""):
         lines.append(f"| Scanner exit code | {safe(tool_exit, 10)} |")
     lines.append("")
+    if manifest.get("settings_edited"):
+        lines += ["**Check by hand:** this change edits scanner settings "
+                  f"({safe(', '.join(manifest['settings_edited']), 200)}). HermaGuard's suppression rules "
+                  "are read from the base revision. Other scanner settings can still affect results.", ""]
 
     not_scanned = []
     if manifest["over_cap"]:
