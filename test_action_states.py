@@ -62,6 +62,12 @@ print(json.dumps(results))
 """
 
 
+# the same, but any settings file may hold the ignores, as with ruff's `extend`
+EXTEND_RUFF_STUB = CONFIG_RUFF_STUB.replace(
+    'for c in ("ruff.toml", "pyproject.toml")', 'for c in os.listdir(".") if os.path.isfile(c) and not c.endswith(".py")')
+assert EXTEND_RUFF_STUB != CONFIG_RUFF_STUB
+
+
 def tool_on_system(name):
     return any(os.path.isfile(f"{d}/{name}") for d in ("/usr/bin", "/usr/local/bin"))
 
@@ -450,6 +456,31 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
                 self.assertIn("on a line this change adds", r.comment)
                 self.assertNotIn("No issues found", r.comment)
                 self.git("reset", "-q", "--hard", start)
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "reading ruff settings needs tomllib")
+    def test_file_that_ruff_settings_extend_hides_nothing(self):
+        ignores = '[lint.per-file-ignores]\n"a.py" = ["ALL"]\n'
+        layouts = {
+            "plain": ({"ruff.toml": 'extend = "lint-base.toml"\n'}, "lint-base.toml"),
+            "from pyproject": ({"pyproject.toml": '[tool.ruff]\nextend = "./cfg.txt"\n'}, "cfg.txt"),
+            "two steps": ({"ruff.toml": 'extend = "one.toml"\n', "one.toml": 'extend = "two.toml"\n'}, "two.toml"),
+            "escaped name": ({"ruff.toml": 'extend = "lint\\u002dbase.toml"\n'}, "lint-base.toml"),
+        }
+        for label, (base, edited) in layouts.items():
+            with self.subTest(layout=label):
+                start = self.git("rev-parse", "HEAD").strip()
+                self.commit_to_base(dict(base, **{edited: "line-length = 100\n"}))
+                r = self.run_case({"a.py": self.VULN, edited: ignores}, ruff_stub=EXTEND_RUFF_STUB)
+                self.assertIn("on a line this change adds", r.comment)
+                self.assertIn("edits scanner settings", r.comment)
+                self.assertIn(edited, r.comment)
+                self.git("reset", "-q", "--hard", start)
+
+    def test_extended_settings_left_alone_still_apply(self):
+        self.commit_to_base({"ruff.toml": 'extend = "lint-base.toml"\n',
+                             "lint-base.toml": '[lint.per-file-ignores]\n"a.py" = ["ALL"]\n'})
+        r = self.run_case({"a.py": self.VULN}, ruff_stub=EXTEND_RUFF_STUB)
+        self.assertNotIn("shell injection", r.comment)
 
     def test_ruff_settings_already_on_the_base_still_apply(self):
         self.commit_to_base({"ruff.toml": '[lint.per-file-ignores]\n"a.py" = ["ALL"]\n'})

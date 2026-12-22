@@ -149,7 +149,48 @@ def ruff_table(rev: str, path: str):
         return raw
 
 
-def ruff_settings_changed(base: str, head: str, pairs: list) -> bool:
+RUFF_CONFIGS = ("ruff.toml", ".ruff.toml", "pyproject.toml")
+
+
+def ruff_extended_files(rev: str) -> tuple[set, bool]:
+    """Files at `rev` that ruff settings pull in with `extend`, which can have any
+    name, and whether some of them could not be worked out."""
+    listing = git_output("ls-tree", "-r", "-z", "--name-only", rev)
+    if listing is None:
+        return set(), True
+    names = [n.decode("utf-8", "surrogateescape") for n in listing.split(b"\0")]
+    queue = [n for n in names if os.path.basename(n) in RUFF_CONFIGS]
+    seen, extended, unsure = set(queue), set(), False
+    while queue:
+        path = queue.pop()
+        raw = git_output("show", f"{rev}:{path}")
+        if raw is None or b"ruff" not in raw + path.encode("utf-8", "replace") and path not in extended:
+            continue
+        try:
+            import tomllib  # Python 3.11+
+            table = tomllib.loads(raw.decode("utf-8"))
+            if os.path.basename(path) == "pyproject.toml":
+                table = table.get("tool", {}).get("ruff", {})
+            target = table.get("extend")
+        except (ImportError, ValueError, AttributeError):
+            unsure = True
+            continue
+        if not isinstance(target, str):
+            continue
+        if target.startswith(("/", "~")) or "$" in target:
+            unsure = True               # depends on the machine
+            continue
+        target = os.path.normpath(os.path.join(os.path.dirname(path), target))
+        extended.add(target)
+        if target not in seen:
+            seen.add(target)
+            queue.append(target)
+    return extended, unsure
+
+
+def ruff_settings_changed(base: str, head: str, pairs: list, extended=(), unsure: bool = False) -> bool:
+    if unsure or any(p in extended for pair in pairs for p in pair):
+        return True
     for old, new in pairs:
         name = os.path.basename(new)
         if name in ("ruff.toml", ".ruff.toml") or (old and os.path.basename(old) in ("ruff.toml", ".ruff.toml")):
@@ -211,11 +252,12 @@ def cmd_select(env) -> int:
     manifest["added_lines"] = {p: added_lines(base, scanned, old_name.get(p), p) for p in scan_list}
     marker = work / "ruff_settings_changed"
     marker.unlink(missing_ok=True)
-    if ruff_settings_changed(base, scanned, pairs):
+    extended, unsure = ruff_extended_files(scanned)
+    if ruff_settings_changed(base, scanned, pairs, extended, unsure):
         marker.write_text("yes\n")
     manifest["settings_edited"] = sorted({
         p for pair in pairs for p in pair
-        if p and any(fnmatch.fnmatchcase(p, pat) for pat in SCANNER_SETTINGS)})
+        if p and (p in extended or any(fnmatch.fnmatchcase(p, pat) for pat in SCANNER_SETTINGS))})
     (work / "files.list").write_bytes(
         b"\0".join(p.encode("utf-8", "surrogateescape") for p in scan_list))
     (work / "manifest.json").write_text(
