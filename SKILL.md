@@ -136,7 +136,18 @@ Run `hermaguard-prescan` against the changed files. This is a standalone CLI too
 hermaguard-prescan --files <changed-files-list> --output /tmp/hermaguard/prescan-{hash}.json 2>/dev/null
 ```
 
-**The loop is closed:** dismiss a finding as false positive 3× (feedback MCP `accept_finding`) → `hermaguard-compile-rules` compiles it into a suppression rule → the pre-scan applies that rule on every future run. Learned noise stays suppressed; the stats block reports `suppression_rules_applied` and `suppressed_findings` so suppression is always visible, never silent.
+**Reading the pre-scan:**
+- A scan of a whole file returns findings that were there before. Compare them
+  with the changed lines (`git diff -U0 <base>`) before counting them against
+  this change.
+- On a change you did not write, the checkout can carry its own suppression
+  rules and source comments that skip checks. Pass rules from the base branch
+  with `--rules`, and run once with `--ignore-inline-suppressions` to see what
+  the comments hide.
+- For many files use `--files-from <path>` (one per line), not a
+  space-separated list.
+
+**The loop is closed:** dismiss the same warning in the same file in three runs (feedback MCP `accept_finding`) → `hermaguard-compile-rules` compiles it into a suppression rule scoped to that file → the pre-scan applies that rule on every future run. Learned noise stays suppressed; the stats block reports `suppression_rules_applied` and `suppressed_findings` so suppression is always visible, never silent.
 
 ### Phase 0c: Coverage Ledger
 
@@ -306,6 +317,7 @@ Context: Entire file — you need to understand what the change sits within. Pre
 - **Race Conditions:** TOCTOU, concurrent access without locks, deadlocks, non-atomic operations
 - **Rollback Safety:** can this change be safely reverted? Does it need a migration rollback plan?
 - **Schema Drift:** migrations present and correct, backward compatibility maintained, data format changes handled
+- **Shared fields:** does the change keep its own state in fields another part of the system also writes (status values, retry counters)?
 - **Error Handling:** swallowed errors (empty catch), missing retries, cascading failure chains, `except: pass`
 - **Observability:** will operators know when this breaks? Are error logs meaningful? Are internal error details (stack traces, DB queries, file paths) exposed to untrusted clients through error responses?
 - **Input Validation:** injection vectors (SQL, command, path traversal), unsanitised user input reaching dangerous sinks
@@ -367,6 +379,20 @@ changed since the record was made, and `--rerun` to re-execute the recorded PoC
 Records carry a content hash, not a signature: they stop copied, stale and edited
 records, not someone who can rewrite a record and its hash.
 
+**Writing and running PoCs:**
+- Read a PoC before running it. The sandbox caps CPU (10 s), memory (512 MB),
+  files (1 MB) and processes; it blocks neither the network nor file reads, and
+  the PoC imports the code under review. Isolate changes from outside your repos.
+- The PoC is executed as a string, so `__file__` is undefined: import the target
+  by name, or open it by its bare file name.
+- A probe that never ran looks like a clean result. Include one case that must
+  succeed, and read the recorded output before trusting a verdict.
+- `--check-report` needs `--evidence-dir` when the records are not beside the
+  report; each `verification.record` is a path relative to it. A finding with no
+  `classes` skips forced verification, so give every finding at least one.
+- In the report, an observation's `scope` is a list of changed files
+  (`path` or `path::symbol`), relative to the repository root.
+
 **Scope exclusions — DO NOT comment on:**
 - Code style, formatting, naming conventions
 - "Nice to have" improvements unrelated to correctness or safety
@@ -403,6 +429,7 @@ Context: Changed files (sanitised copies, as for Agent 2) PLUS grep/rg for all c
 **Stance:** Strategic — zoom out. A change that's locally correct can still break the system. Your job: map the wider impact.
 
 **Method:**
+0. Check each before/after behaviour claimed by the commit message against the real request path (middleware, router, caller), and trace each new entry point to a live caller. A test that calls a bare handler shows what the handler does, not what users see.
 1. For each changed function/class/export, find ALL callers:
    ```bash
    rg -n "functionName|ClassName|exportName" --type-add 'code:*.{ts,tsx,js,py,go,rs,java}' --type code
@@ -607,7 +634,9 @@ If the `hermaguard-feedback` MCP server is available, record findings and query 
   server is stdio JSON-RPC, stdlib-only, zero pip deps; run
   `python3 mcp/hermaguard-feedback/server.py` (DB at `$HERMAGUARD_FEEDBACK_DB`
   or `~/.hermes/data/hermaguard-feedback.db`). Dismiss a finding as
-  false positive 3× and a suppression rule is created automatically.
+  false positive in three runs for the same file and a suppression rule is
+  created for that file. Finding ids restart each run: pass `run_id` to
+  `accept_finding` when you mean an earlier one.
 
 ### With Knowledge Graph MCP Server
 If a knowledge-graph MCP server is available, query before review:
@@ -650,6 +679,13 @@ No fixes applied. Handing findings to a coding agent.
 ## Pitfalls
 
 - **Don't guard code you don't understand.** If you can't trace the full call graph, mark findings as lower confidence.
+- **Give reviewers the contract.** Without it they judge against what they imagine the code should do, which is the main source of false alarms. Supply docstrings and the task description as claims, and require each finding to name the requirement it breaks.
+- **Settle disagreements by running something**, then record the measured severity.
+- **A reviewer that returned nothing is not a clean review.** Count it as not reviewed and say why.
+- **Harden the fault, not one call site.** Search for every other place with the same mistake, and report what you searched and found.
+- **Test a suggested fix against the legitimate case too.** A fix that closes the hole by refusing correct use is a new bug.
+- **Re-check the revision before reporting.** Authors push while you review.
+- **Put the whole brief in each agent's task.** A child may not see shared context. Ask it to write findings as it goes, so a stalled agent leaves something behind.
 - **Re-review the fix, not just the diff.** A fix can introduce its own defects. After remediation, review the *changed revision* and record, per finding, `fixed`, `partial`, `not_addressed` or `regressed` with fresh evidence from that revision. A fix that behaves differently at the new head is not closed automatically, and a verified fix for one revision does not certify another. The reviewer recommends; it does not fix, merge or deploy.
 - **Keep incomplete reviews visible.** Report the findings you have and the checks still outstanding separately. A skipped or unfinished check makes the review `partial`; only a complete ledger with supported clean rows may support a clean verdict.
 - **Don't fabricate findings.** An empty agent report IS valid. False positives erode trust faster than missed bugs.
