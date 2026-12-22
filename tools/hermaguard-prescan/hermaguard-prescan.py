@@ -412,7 +412,12 @@ STRICT_FLAGS = {
 }
 
 
-def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False) -> tuple[str | None, list]:
+# Flags that make a tool ignore the settings files found in the checkout.
+ISOLATE_FLAGS = {"ruff": ["--isolated"]}
+
+
+def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False,
+             isolate: bool = False) -> tuple[str | None, list]:
     """Run a single tool. Returns (None, [findings]) on success or (error_msg, []) on failure."""
     if not files:
         return f"no files for {tool_def['name']}", []
@@ -426,9 +431,11 @@ def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False) -> 
     if not cmd:
         return f"{tool_def['name']} produced an empty command", []
     cmd[0] = tool_path
-    if strict and tool_def["name"] in STRICT_FLAGS:
+    extra = (STRICT_FLAGS.get(tool_def["name"], []) if strict else []) + \
+            (ISOLATE_FLAGS.get(tool_def["name"], []) if isolate else [])
+    if extra:
         # the file list is last on every command these flags apply to
-        cmd[-len(safe_files):-len(safe_files)] = STRICT_FLAGS[tool_def["name"]]
+        cmd[-len(safe_files):-len(safe_files)] = extra
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
@@ -599,7 +606,7 @@ def derive_state(*, requested: int, in_scope: int, examined_in_scope: int,
 
 def run_prescan(files: list, restrict_tools: list | None = None,
                 rules_path: str | None = None, check_exists: bool = True,
-                strict: bool = False) -> dict:
+                strict: bool = False, isolate: bool = False) -> dict:
     """Main entry point. Run all applicable tools on given files.
 
     Returns the output dict. `stats.state` says how far the result can be
@@ -644,7 +651,7 @@ def run_prescan(files: list, restrict_tools: list | None = None,
         if entry not in tools_skipped:
             tools_skipped.append(entry)
 
-    mode = {"strict": True} if strict else {}
+    mode = {name: True for name, on in (("strict", strict), ("isolate", isolate)) if on}
 
     # Language tools, one run per (tool, extension) so no group is dropped.
     for ext, g in groups.items():
@@ -772,6 +779,10 @@ def main():
         help="Report findings that source comments (nosec, noqa, nosemgrep, eslint-disable) ask tools to skip."
     )
     parser.add_argument(
+        "--ignore-repo-settings", action="store_true",
+        help="Run ruff without the checkout's ruff settings."
+    )
+    parser.add_argument(
         "--version", action="version", version=f"%(prog)s {VERSION}"
     )
     args = parser.parse_args()
@@ -799,7 +810,8 @@ def main():
     else:
         restrict = [t.strip() for t in args.tools.split(",")] if args.tools else None
         output = run_prescan(files, restrict, rules_path=args.rules,
-                             strict=args.ignore_inline_suppressions)
+                             strict=args.ignore_inline_suppressions,
+                             isolate=args.ignore_repo_settings)
 
     # Write output
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)

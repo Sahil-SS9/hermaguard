@@ -136,6 +136,30 @@ def added_lines(base: str, head: str, old: str | None, path: str) -> list[int]:
     return lines
 
 
+def ruff_table(rev: str, path: str):
+    """The [tool.ruff] table of a pyproject.toml at `rev`; the raw bytes when it
+    cannot be parsed, so that any edit then counts as a change."""
+    raw = git_output("show", f"{rev}:{path}")
+    if raw is None:
+        return None
+    try:
+        import tomllib  # Python 3.11+
+        return tomllib.loads(raw.decode("utf-8")).get("tool", {}).get("ruff")
+    except (ImportError, ValueError):
+        return raw
+
+
+def ruff_settings_changed(base: str, head: str, pairs: list) -> bool:
+    for old, new in pairs:
+        name = os.path.basename(new)
+        if name in ("ruff.toml", ".ruff.toml") or (old and os.path.basename(old) in ("ruff.toml", ".ruff.toml")):
+            return True
+        if "pyproject.toml" in (name, os.path.basename(old or "")):
+            if ruff_table(base, old or new) != ruff_table(head, new):
+                return True
+    return False
+
+
 def classify(changed: list[str], patterns: list[str], max_files: int) -> dict:
     in_scope, skipped_pattern, not_scannable = [], [], []
     for path in changed:
@@ -185,6 +209,10 @@ def cmd_select(env) -> int:
     pairs = changed_names(base, scanned)
     old_name = {new: old for old, new in pairs}
     manifest["added_lines"] = {p: added_lines(base, scanned, old_name.get(p), p) for p in scan_list}
+    marker = work / "ruff_settings_changed"
+    marker.unlink(missing_ok=True)
+    if ruff_settings_changed(base, scanned, pairs):
+        marker.write_text("yes\n")
     manifest["settings_edited"] = sorted({
         p for pair in pairs for p in pair
         if p and any(fnmatch.fnmatchcase(p, pat) for pat in SCANNER_SETTINGS)})
@@ -331,9 +359,9 @@ def render_comment(*, state, reason, manifest, report, findings, hidden_before, 
     ]
     hidden_now = sum(1 for f in findings if f.get("hidden_by_new_comment"))
     if hidden_now:
-        lines.append(f"| Hidden by comments on lines this change adds (counted) | {hidden_now} |")
+        lines.append(f"| Hidden by comments or settings, on lines this change adds (counted) | {hidden_now} |")
     if hidden_before:
-        lines.append(f"| Hidden by comments on other lines (not counted) | {len(hidden_before)} |")
+        lines.append(f"| Hidden by comments or settings, on other lines (not counted) | {len(hidden_before)} |")
     if stats.get("suppressed_findings"):
         lines.append(f"| Suppressed by rules from the base revision | {int(stats['suppressed_findings'])} |")
     if tool_exit not in (None, ""):
@@ -369,7 +397,7 @@ def render_comment(*, state, reason, manifest, report, findings, hidden_before, 
             for f in items[:PER_SEVERITY_CAP]:
                 lines.append(f"- `{safe(f.get('file', '?'), 120)}:{safe(f.get('line', '?'), 10)}` - "
                              f"**{safe(f.get('tool', '?'), 30)}** {safe(f.get('message', ''))}"
-                             + (" _(hidden by a comment, on a line this change adds)_"
+                             + (" _(hidden by a comment or setting, on a line this change adds)_"
                                 if f.get("hidden_by_new_comment") else ""))
             if len(items) > PER_SEVERITY_CAP:
                 lines.append(f"- ...{len(items) - PER_SEVERITY_CAP} more {sev} finding(s) not shown (cap {PER_SEVERITY_CAP} per severity).")

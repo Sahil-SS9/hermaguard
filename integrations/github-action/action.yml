@@ -77,8 +77,13 @@ runs:
         echo "$?" >"$RUNNER_TEMP/hermaguard/scan_exit"
         cat "$RUNNER_TEMP/hermaguard/scan.log"
         # Second pass without inline suppressions, so a comment added by the
-        # change cannot silently remove a finding.
-        scan --ignore-inline-suppressions --output "$RUNNER_TEMP/hermaguard/prescan_strict.json" \
+        # change cannot silently remove a finding. When the change edits ruff
+        # settings, this pass ignores them too.
+        strict=(--ignore-inline-suppressions)
+        if [ -f "$RUNNER_TEMP/hermaguard/ruff_settings_changed" ]; then
+          strict+=(--ignore-repo-settings)
+        fi
+        scan "${strict[@]}" --output "$RUNNER_TEMP/hermaguard/prescan_strict.json" \
           >"$RUNNER_TEMP/hermaguard/scan_strict.log" 2>&1
         exit 0
 

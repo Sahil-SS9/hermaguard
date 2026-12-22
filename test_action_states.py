@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,6 +42,23 @@ for name in files:
             results.append({"test_id": "B605", "issue_severity": "HIGH", "filename": "./" + name,
                             "line_number": number, "issue_text": "shell injection"})
 print(json.dumps({"results": results}))
+"""
+
+
+# ruff stand-in that, like ruff, obeys a config file in the checkout unless the
+# caller passes --isolated.
+CONFIG_RUFF_STUB = """#!/usr/bin/env python3
+import json, os, sys
+ignored = "--isolated" not in sys.argv and any(
+    os.path.exists(c) and "per-file-ignores" in open(c).read() for c in ("ruff.toml", "pyproject.toml"))
+results = []
+if not ignored:
+    for name in [a for a in sys.argv[1:] if a.endswith(".py")]:
+        for number, line in enumerate(open(name), 1):
+            if "os.system(" in line:
+                results.append({"code": "S605", "filename": os.path.abspath(name),
+                                "location": {"row": number}, "message": "shell injection"})
+print(json.dumps(results))
 """
 
 
@@ -420,6 +438,32 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
                           base_moves_on={"a.py": "import re\nimport sys\nimport json\n" + body})
         self.assertEqual(r.exit_code, 1, r.comment)
         self.assertIn("on a line this change adds", r.comment)
+
+    def test_ruff_settings_edited_by_the_change_hide_nothing(self):
+        for name, text in (("ruff.toml", '[lint.per-file-ignores]\n"a.py" = ["ALL"]\n'),
+                           ("pyproject.toml", '[tool.ruff.lint.per-file-ignores]\n"a.py" = ["ALL"]\n')):
+            with self.subTest(name=name):
+                start = self.git("rev-parse", "HEAD").strip()
+                r = self.run_case({"a.py": self.VULN, name: text}, ruff_stub=CONFIG_RUFF_STUB)
+                # ruff findings are MEDIUM, below the blocking threshold: they must be shown
+                self.assertIn("shell injection", r.comment)
+                self.assertIn("on a line this change adds", r.comment)
+                self.assertNotIn("No issues found", r.comment)
+                self.git("reset", "-q", "--hard", start)
+
+    def test_ruff_settings_already_on_the_base_still_apply(self):
+        self.commit_to_base({"ruff.toml": '[lint.per-file-ignores]\n"a.py" = ["ALL"]\n'})
+        r = self.run_case({"a.py": self.VULN}, ruff_stub=CONFIG_RUFF_STUB)
+        self.assertNotIn("shell injection", r.comment)
+        self.assertIn("No issues found", r.comment)
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "reading pyproject.toml needs tomllib")
+    def test_other_pyproject_edits_do_not_override_base_ruff_settings(self):
+        ignores = '[tool.ruff.lint.per-file-ignores]\n"a.py" = ["ALL"]\n'
+        self.commit_to_base({"pyproject.toml": ignores})
+        r = self.run_case({"a.py": self.VULN, "pyproject.toml": ignores + '[project]\nname = "x"\n'},
+                          ruff_stub=CONFIG_RUFF_STUB)
+        self.assertNotIn("shell injection", r.comment)
 
     def test_marking_a_file_binary_does_not_make_new_comments_old(self):
         r = self.run_case({"a.py": "import os\nos.system(input())  # nosec\n", ".gitattributes": "a.py -diff\n"},
