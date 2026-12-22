@@ -21,18 +21,21 @@ Verdicts:
               never ran the target code, or the signal also appears on the
               --control copy. Honest label — never silently upgraded.
 
-"The target code ran" means: for a Python target, the function holding the
+"The target code ran" means, for a Python target, that the function holding the
 finding's "line" was entered (any function when no line is given; the module
-when it has none), or a process that runs the file (or a program compiled from
-it) was started with subprocess or os.system. For other languages only the
-second applies.
-Reading, checking or compiling the file is not running it. This catches honest mistakes; it cannot stop a PoC written
-to fake it.
+when it has none), in the PoC or in any Python it started. Start Python without
+-I or -E, or the check cannot see it. For other languages only the launch of
+the file, or of a program compiled from it, can be seen. A launch is weaker
+evidence: it gives VERIFIED only together with --expect-output, and never
+REFUTED. Reading, checking or compiling the file is not running it. This catches
+honest mistakes; it cannot stop a PoC written to fake it.
 
 Sandbox hardening (stdlib only, per-run):
   - cwd: throwaway temp dir
-  - env: empty (no credentials, no HOME leakage)
-  - rlimits: CPU 10s, address space 512MB, file size 1MB, and a process cap of
+  - env: only a standard PATH and this tool's own PYTHONPATH (no credentials,
+    no HOME)
+  - rlimits: CPU 10s, file size 1MB, address space 512MB (Python targets only:
+    other runtimes reserve more than that at start), and a process cap of
     256 above what the account already runs (the kernel counts every task of
     the user, so a fixed small cap would stop any PoC that starts a thread)
   - own process group; killed hard on timeout
@@ -118,6 +121,7 @@ _CLASS_ID = re.compile(r"CWE-\d+|HG-[A-Z]+(-[A-Z]+)*")
 MAX_OUTPUT_BYTES = 4096
 LIMIT_CPU_SECONDS = 10
 LIMIT_AS_BYTES = 512 * 1024 * 1024
+SANDBOX_PATH = "/usr/local/bin:/usr/bin:/bin"  # compilers need one to find their own parts
 LIMIT_FSIZE_BYTES = 1024 * 1024
 # RLIMIT_NPROC counts every task (process or thread) of the USER, not of the
 # PoC. The cap is therefore the account's current task count plus this much.
@@ -194,87 +198,95 @@ def _nproc_limit():
     return None
 
 
-def _sandbox_limits(nproc_limit=None):
+def _sandbox_limits(nproc_limit=None, cap_memory=True):
     """preexec_fn: apply rlimits in the child before exec. No-op when the
     resource module is unavailable (Windows) — timeout is the backstop."""
     if not _HAS_RESOURCE:
         return
     resource.setrlimit(resource.RLIMIT_CPU, (LIMIT_CPU_SECONDS, LIMIT_CPU_SECONDS))
-    resource.setrlimit(resource.RLIMIT_AS, (LIMIT_AS_BYTES, LIMIT_AS_BYTES))
+    if cap_memory:
+        resource.setrlimit(resource.RLIMIT_AS, (LIMIT_AS_BYTES, LIMIT_AS_BYTES))
     resource.setrlimit(resource.RLIMIT_FSIZE, (LIMIT_FSIZE_BYTES, LIMIT_FSIZE_BYTES))
     if nproc_limit is not None:
         resource.setrlimit(resource.RLIMIT_NPROC, (nproc_limit, nproc_limit))
 
 
-# Runs inside the sandbox ahead of the PoC and leaves a note when the target runs.
+# Runs inside the sandbox as `sitecustomize`, so it loads in the PoC's Python and
+# in every Python the PoC starts, and leaves a note when the target runs. A
+# Python target is traced. Any other file can only be seen being launched.
 _WATCH = """
-def _runs(args, name, built, depth=0):
-    # True when this command runs the file called name. Printing, searching,
-    # syntax-checking or compiling it is not running it. built collects what a
-    # compiler made from it, because running that does count.
+def _launches(args, target, cwd, built, depth=0):
+    # True when this command starts the target. Printing, searching, checking or
+    # compiling it is not starting it. built collects what a compiler made from
+    # it, because starting that does count.
     import os, re, shlex
     base = os.path.basename
+    def real(path):
+        return os.path.realpath(os.path.join(cwd, path))
     if isinstance(args, (str, bytes)):
-        lexer = shlex.shlex(os.fsdecode(args), posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        command, commands = [], []
+        lexer = shlex.shlex(os.fsdecode(args).replace(chr(10), " ; "), posix=True, punctuation_chars=True)
+        lexer.whitespace_split, lexer.commenters = True, ""
+        commands, command, certain, redirect = [], [], True, False
         for token in lexer:
-            if token and not token.strip("();<>|&"):
-                commands.append(command)
+            if token.strip("();<>|&"):
+                if not redirect:
+                    command.append(token)
+                redirect = False
+                continue
+            redirect = "<" in token or ">" in token
+            if not redirect:
+                if certain:
+                    commands.append(command)
                 command = []
-            else:
-                command.append(token)
-        return any([_runs(c, name, built, depth) for c in commands + [command] if c])
+                if token != "|":           # after && or || it may never start
+                    certain = token not in ("&&", "||")
+        if certain:
+            commands.append(command)
+        return any([_launches(c, target, cwd, built, depth) for c in commands if c])
     parts = [os.fsdecode(p) for p in args]
     while parts and (base(parts[0]) in ("env", "nohup", "nice", "timeout", "stdbuf", "setsid", "exec", "npx")
                      or "=" in parts[0].split("/")[0]):
         parts = parts[1:]
-        while parts and (parts[0].startswith("-") or re.fullmatch(r"[0-9.]+[smhd]?", parts[0])):
+        while parts and (parts[0].startswith("-") or re.fullmatch("[0-9.]+[smhd]?", parts[0])):
             parts = parts[1:]
     if not parts:
         return False
-    program, rest = base(parts[0]), parts[1:]
-    if program == name:
-        return True
-    if os.path.realpath(parts[0]) in built or (program == "java" and "java" in built):
-        return True
-    if re.fullmatch(r"(gcc|cc|clang|g[+][+]|c[+][+]|clang[+][+])(-[0-9.]+)?|rustc|javac|tsc|go", program) \\
-            and any(base(p) == name for p in rest) and rest[:1] != ["run"]:
-        stem = os.path.splitext(name)[0]
+    program, rest, stem = base(parts[0]), parts[1:], os.path.splitext(base(target))[0]
+    if "/" in parts[0] and real(parts[0]) in [target] + built:
+        return os.path.isfile(real(parts[0]))
+    if program in ("source", "."):
+        return bool(rest) and real(rest[0]) == target
+    if re.fullmatch("(gcc|cc|clang|g[+][+]|c[+][+]|clang[+][+])(-[0-9.]+)?|rustc|tsc|go", program) and (
+            rest[:1] != ["run"] and any(real(p) == target for p in rest)):
         made = [rest[i + 1] for i, p in enumerate(rest[:-1]) if p == "-o"] or [
             {"rustc": stem, "go": stem, "tsc": stem + ".js"}.get(program, "a.out")]
-        built.extend(os.path.realpath(p) for p in made)
-        if program == "javac":
-            built.append("java")
+        built.extend(real(p) for p in made)
         return False
-    shell = re.fullmatch(r"(ba|da|z|k|a)?sh", program)
-    if not shell and not re.fullmatch(r"(python|pypy)[0-9.]*|node|deno|bun|ruby|perl|php|lua[0-9.]*|Rscript|java|go"
-                                      r"|tsx|ts-node", program):
+    shell = re.fullmatch("(ba|da|z|k|a)?sh", program)
+    if not shell and not re.fullmatch("node|deno|bun|ruby|perl|php|lua[0-9.]*|Rscript|java|go|tsx|ts-node", program):
         return False
-    check_only = {"node": ("-c", "--check"), "php": ("-l",), "ruby": ("-c",), "perl": ("-c",)}.get(
-        program, ("-n",) if shell else ())
     if program in ("go", "deno", "bun"):
         if rest[:1] != ["run"]:
             return False
         rest = rest[1:]
     while rest and rest[0].startswith("-") and rest[0] != "-":
         flag = rest[0]
-        if flag in check_only:
+        letters = "" if flag.startswith(("--", "-M", "-I")) else flag[1:]
+        if shell and "c" in letters:
+            return depth < 3 and len(rest) > 1 and _launches(rest[1], target, cwd, built, depth + 1)
+        if (shell and "n" in letters) or (program in ("perl", "ruby") and "c" in letters) or (
+                program == "php" and flag == "-l") or (program == "node" and flag in ("-c", "--check")):
+            return False                   # syntax check only
+        if not shell and flag in ("-e", "-E", "--eval", "-p", "-r"):
             return False
-        if shell and re.fullmatch("-[a-z]*c", flag):
-            return depth < 3 and len(rest) > 1 and _runs(rest[1], name, built, depth + 1)
-        if program.startswith(("python", "pypy")):
-            if flag == "-m":
-                return len(rest) > 1 and rest[1] == os.path.splitext(name)[0]
-            if flag == "-c":
-                return False
-        elif flag in ("-e", "--eval", "-p", "-r"):
-            return False
-        rest = rest[2:] if flag in ("-W", "-X", "-o", "-cp", "-classpath") else rest[1:]
-    script = os.path.realpath(rest[0]) if rest else ""
-    return bool(rest) and (base(rest[0]) == name or script in built)
+        rest = rest[2:] if flag in ("-o", "-cp", "-classpath") else rest[1:]
+    if not rest:
+        return False
+    if program == "java" and rest[0] == stem:
+        return target.endswith(".java")
+    return real(rest[0]) in [target] + built
 
-def _watch(paths, lines, in_function, name, marker):
+def _watch(target, lines, in_function, marker, folder):
     import os, subprocess, sys, threading  # local, so the PoC cannot rebind them
     wanted, seen = None if lines is None else frozenset(lines), set()
     def note(kind):
@@ -283,36 +295,51 @@ def _watch(paths, lines, in_function, name, marker):
             fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             os.write(fd, (kind + chr(10)).encode())
             os.close(fd)
-    def trace(frame, event, arg):
-        code = frame.f_code
-        if "executed" in seen or code.co_filename not in paths:
-            return None
-        if wanted is None or (event == "line" and frame.f_lineno in wanted
-                              and (not in_function or code.co_flags & 1)):
-            note("executed")
-            return None
-        return trace
-    started, built = subprocess.Popen.__init__, []
+    started = subprocess.Popen.__init__
+    if target.endswith(".py"):
+        known = {}
+        def is_target(name):
+            if name not in known:
+                try:
+                    known[name] = not name.startswith("<") and os.path.realpath(name) == target
+                except Exception:
+                    known[name] = False
+            return known[name]
+        def trace(frame, event, arg):
+            code = frame.f_code
+            if "executed" in seen or not is_target(code.co_filename):
+                return None
+            if wanted is None or (event == "line" and frame.f_lineno in wanted
+                                  and (not in_function or code.co_flags & 1)):
+                note("executed")
+                return None
+            return trace
+        def launch(self, args, *more, **options):
+            env = options.get("env")
+            if env is not None:            # keep this file loaded in a Python started with its own env
+                options["env"] = dict(env, PYTHONPATH=os.pathsep.join(
+                    p for p in (env.get("PYTHONPATH"), folder) if p))
+            started(self, args, *more, **options)
+        subprocess.Popen.__init__ = launch
+        threading.settrace(trace)
+        sys.settrace(trace)
+        return
+    built, system = [], os.system
+    def look(args, cwd):
+        try:
+            if _launches(args, target, os.path.realpath(cwd or "."), built):
+                note("subprocess")
+        except Exception:
+            pass                           # cannot tell: not counted
     def launch(self, args, *more, **options):
         started(self, args, *more, **options)  # raises when it cannot start
-        try:
-            if _runs(args, name, built):
-                note("subprocess")
-        except Exception:
-            pass                               # cannot tell: not counted
-    subprocess.Popen.__init__ = launch
-    system = os.system
+        look(args, options.get("cwd"))
     def shell_out(command):
         status = system(command)
-        try:
-            if status >> 8 not in (126, 127) and _runs(command, name, built):
-                note("subprocess")
-        except Exception:
-            pass
+        if status >> 8 not in (126, 127):
+            look(command, None)
         return status
-    os.system = shell_out
-    threading.settrace(trace)
-    sys.settrace(trace)
+    subprocess.Popen.__init__, os.system = launch, shell_out
 """
 
 
@@ -338,7 +365,8 @@ def _cited_lines(target_path: str, line) -> tuple:
         if holding:
             return sorted(body(min(holding, key=span))), True
         statements = [n for n in ast.walk(tree)
-                      if isinstance(n, ast.stmt) and n.lineno <= line <= n.end_lineno]
+                      if isinstance(n, ast.stmt) and not isinstance(n, ast.ClassDef)
+                      and n.lineno <= line <= n.end_lineno]
         if statements:
             s = min(statements, key=span)
             return list(range(s.lineno, s.end_lineno + 1)), False
@@ -352,19 +380,24 @@ def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
     """Run the PoC in the sandbox and return the evidence dict. With a control
     (a fixed or base copy of the target) a VERIFIED signal must not appear on it."""
     evidence = _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line)
+    clean = evidence.pop("clean", False)
     if control_path and target_path and evidence["verdict"] == VERIFIED:
+        # Lines move between versions, so the control only has to run some
+        # function, or just be loaded when the finding is in module-level code.
+        any_code = not _cited_lines(target_path, line)[1]
         with tempfile.TemporaryDirectory(prefix="hermaguard-control-") as d:
             copy = shutil.copy(control_path, os.path.join(d, os.path.basename(target_path)))
-            control = _run_once(poc_path, copy, expect_fail, expect_output, timeout, None)
-        evidence["control_verdict"] = control["verdict"]
-        if control["verdict"] != REFUTED:
+            control = _run_once(poc_path, copy, expect_fail, expect_output, timeout, None, any_code)
+        clean = control.pop("clean", False)
+        evidence["control_verdict"] = REFUTED if clean else control["verdict"]
+        if not clean:
             evidence["verdict"] = UNVERIFIED
             evidence["signal"] = ("the control copy did not run cleanly without the signal "
                                   f"(it gave {control['verdict']}) — nothing proven")
     return evidence
 
 
-def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line) -> dict:
+def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line, any_code=False) -> dict:
     tmpdir = tempfile.mkdtemp(prefix="hermaguard-verify-")
     nproc_limit = _nproc_limit()
     try:
@@ -372,37 +405,44 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line) 
         # the target by its basename — self-contained, no repo access needed.
         staged_poc = os.path.join(tmpdir, "poc.py")
         shutil.copy(poc_path, staged_poc)
-        watch, marker = "", os.path.join(tmpdir, ".hg-target-ran")
+        env, marker = {"PATH": SANDBOX_PATH}, os.path.join(tmpdir, ".hg-target-ran")
+        # node, ASan and the like reserve far more address space than they use,
+        # so a cap would kill them before the target runs.
+        cap_memory = not target_path or target_path.endswith(".py")
         if target_path:
-            name = os.path.basename(target_path)
-            staged = shutil.copy(target_path, os.path.join(tmpdir, name))
-            lines, in_function = _cited_lines(staged, line) if name.endswith(".py") else (None, False)
-            paths = {staged, os.path.realpath(staged), name}
-            watch = f"{_WATCH}\n_watch({paths!r}, {lines!r}, {in_function!r}, {name!r}, {marker!r})\n"
+            staged = shutil.copy(target_path, os.path.join(tmpdir, os.path.basename(target_path)))
+            lines, in_function = (None, False) if any_code or not cap_memory else _cited_lines(staged, line)
+            folder = os.path.join(tmpdir, ".hg-watch")
+            os.mkdir(folder)
+            Path(folder, "sitecustomize.py").write_text(
+                f"{_WATCH}\n_watch({os.path.realpath(staged)!r}, {lines!r}, {in_function!r}, {marker!r}, {folder!r})\n",
+                encoding="utf-8")
+            env["PYTHONPATH"] = folder
 
         start = time.monotonic()
         try:
-            # -I strips user site-packages/env PYTHONPATH injection; cwd is
-            # prepended to sys.path by -I only for scripts — belt and braces:
-            # pass the sandbox dir explicitly so `import app` resolves to the
-            # STAGED copy, never the repo original.
-            cmd = [sys.executable, "-I", "-c",
-                   f"import sys; sys.path.insert(0, {tmpdir!r})\n{watch}\nexec(open({staged_poc!r}).read())"]
-            kwargs = dict(cwd=tmpdir, env={}, capture_output=True, text=True, timeout=timeout)
+            # The environment is built here, not inherited, and -s keeps out user
+            # site-packages. Pass the sandbox dir explicitly so `import app`
+            # resolves to the STAGED copy, never the repo original.
+            cmd = [sys.executable, "-s", "-c",
+                   f"import sys; sys.path.insert(0, {tmpdir!r}); exec(open({staged_poc!r}).read())"]
+            kwargs = dict(cwd=tmpdir, env=env, capture_output=True, text=True, errors="replace", timeout=timeout)
             if _POSIX:
                 # preexec_fn/start_new_session are POSIX-only; on Windows the
                 # wall-clock timeout remains the isolation backstop.
-                kwargs["preexec_fn"] = lambda: _sandbox_limits(nproc_limit)
+                kwargs["preexec_fn"] = lambda: _sandbox_limits(nproc_limit, cap_memory)
                 kwargs["start_new_session"] = True
             proc = subprocess.run(cmd, **kwargs)
             duration_ms = int((time.monotonic() - start) * 1000)
             exit_code = proc.returncode
+            # judged in full below; only the stored copy is cut
+            combined = f"{proc.stdout}\n{proc.stderr}"
             stdout = _truncate(proc.stdout)
             stderr = _truncate(proc.stderr)
             timed_out = False
         except subprocess.TimeoutExpired as e:
             duration_ms = int((time.monotonic() - start) * 1000)
-            exit_code = None
+            exit_code, combined = None, ""
             stdout = _truncate((e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""))
             stderr = _truncate((e.stderr or b"").decode() if isinstance(e.stderr, bytes) else (e.stderr or ""))
             timed_out = True
@@ -423,14 +463,15 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line) 
             "duration_ms": duration_ms,
             "timed_out": timed_out,
             "sandbox": {
-                "env": "empty",
+                "env": "PATH only, plus this tool's PYTHONPATH when a target is given",
                 "cwd": "throwaway tmpdir",
                 "rlimits_applied": _HAS_RESOURCE and _POSIX,
-                "rlimits": {"cpu_s": LIMIT_CPU_SECONDS, "as_mb": LIMIT_AS_BYTES // (1024 * 1024),
+                "rlimits": {"cpu_s": LIMIT_CPU_SECONDS,
+                            "as_mb": LIMIT_AS_BYTES // (1024 * 1024) if cap_memory else None,
                             "fsize_mb": LIMIT_FSIZE_BYTES // (1024 * 1024),
                             # the cap actually set (None = not applied), and how it was derived
                             "nproc": nproc_limit, "nproc_headroom": LIMIT_NPROC_HEADROOM},
-                "isolated_python": True,  # -I: no user site, no env vars, no path injection
+                "isolated_python": True,  # no user site-packages, no inherited environment
             },
         }
 
@@ -440,7 +481,6 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line) 
             return evidence
 
         # ---- Deterministic verdict from execution evidence ----
-        combined = (stdout or "") + "\n" + (stderr or "")
         failed = exit_code != 0
         matched = bool(expect_output) and re.search(expect_output, combined) is not None
         signal_observed = []
@@ -484,9 +524,17 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line) 
                 evidence["signal"] = "clean run with no expectation specified — nothing proven"
         if exercised == "no" and evidence["verdict"] != UNVERIFIED:
             evidence["signal"] = ("the target code was not seen to run, so nothing about it is proven — import and "
-                                  "call it, or run the file with subprocess (for multiprocessing, use the "
-                                  "'fork' start method)")
+                                  "call it, or start the file in a command of its own")
             evidence["verdict"] = UNVERIFIED
+        elif exercised == "subprocess" and not (evidence["verdict"] == VERIFIED and matched):
+            # Only a launch was seen: a program can also fail, or end quietly,
+            # before it reaches the cited code.
+            if evidence["verdict"] != UNVERIFIED:
+                evidence["signal"] = ("the file was started, but nothing shows the cited code ran — name what the "
+                                      "fault prints with --expect-output")
+            evidence["verdict"] = UNVERIFIED
+        evidence["clean"] = (not failed and not matched and exercised != "no"
+                             and "Traceback (most recent call last)" not in combined)
         return evidence
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)

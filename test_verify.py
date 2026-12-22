@@ -467,14 +467,84 @@ class TestTargetMustRun(unittest.TestCase):
         launches = ("[sys.executable, 'app.py']", "[sys.executable, '-u', '-W', 'ignore', './app.py', 'arg']",
                     "[sys.executable, '-m', 'app']", "['/usr/bin/env', 'A=1', sys.executable, 'app.py']",
                     "f'cd . && {sys.executable} app.py | cat', shell=True",
-                    "['/bin/sh', '-c', f'{sys.executable} app.py']")
+                    "['/bin/sh', '-c', f'{sys.executable} app.py']", "[sys.executable, '-c', 'import app']",
+                    "[sys.executable, 'app.py'], env={'A': '1'}")
         for launch in launches:
             with self.subTest(launch=launch):
                 ev = self.run_poc("import subprocess, sys\n"
-                                  "import os; os.environ['PYTHONPATH'] = '.'\n"
                                   f"r = subprocess.run({launch}, capture_output=True, text=True)\nprint(r.stdout, r.stderr)\n",
                                   target_text="print('BUG')\n", expect_output="BUG")
-                self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "subprocess"), ev)
+                self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "executed"), ev)
+
+    def test_every_multiprocessing_start_method_is_seen(self):
+        import multiprocessing
+        for method in multiprocessing.get_all_start_methods():
+            with self.subTest(method=method):
+                ev = self.run_poc("import multiprocessing, app\n"
+                                  f"c = multiprocessing.get_context('{method}')\n"
+                                  "p = c.Process(target=app.shout); p.start(); p.join()\n",
+                                  target_text="def shout():\n    print('BUG', flush=True)\n", expect_output="BUG", line=2)
+                self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "executed"), ev)
+
+    def test_starting_a_file_that_is_not_the_target_proves_nothing(self):
+        # src/app.py does not exist in the sandbox: Python fails to open it
+        launch = "import subprocess, sys\nr = subprocess.run([sys.executable, 'src/app.py'], capture_output=True)\n"
+        ev = self.run_poc(launch + "r.check_returncode()\n", expect_fail=True)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("UNVERIFIED", "no"), ev)
+        ev = self.run_poc(launch + "print(b'TypeError' in r.stderr)\n", expect_output="TypeError")
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    def test_running_the_file_without_the_cited_function_proves_nothing(self):
+        ev = self.run_poc("import subprocess, sys\nsubprocess.run([sys.executable, 'app.py'])\nprint('TypeError')\n",
+                          expect_output="TypeError", line=5)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("UNVERIFIED", "no"), ev)
+
+    @unittest.skipUnless(os.path.exists("/bin/sh"), "needs /bin/sh")
+    def test_a_launch_alone_neither_verifies_nor_refutes(self):
+        run = "import subprocess\nr = subprocess.run(['/bin/sh', 't.sh'], capture_output=True, text=True)\n"
+        for text, tail, expected in (("exit 3\n", "r.check_returncode()\n", {"expect_fail": True}),
+                                     ("exit 3\n", "r.check_returncode()\n", {}),
+                                     ("true\n", "print('fine')\n", {"expect_output": "BUG"}),
+                                     ("true\n", "", {"expect_fail": True})):
+            with self.subTest(text=text, expected=expected):
+                ev = self.run_poc(run + tail, target_text=text, name="t.sh", **expected)
+                self.assertEqual((ev["verdict"], ev["target_exercised"]), ("UNVERIFIED", "subprocess"), ev)
+
+    @unittest.skipUnless(os.path.exists("/bin/sh"), "needs /bin/sh")
+    def test_which_shell_commands_start_the_target(self):
+        for command, started in (("sh t.sh", True), ("sh -e ./t.sh arg", True), (". ./t.sh", True),
+                                 ("true\nsh t.sh", True), ("true; sh t.sh | cat", True), ("sh t.sh > out.txt", True),
+                                 ("wc -l < t.sh", False), ("sh -n t.sh", False), ("sh -en t.sh", False),
+                                 ("perl -wc t.sh", False), ("ruby -wc t.sh", False), ("false && sh t.sh", False),
+                                 ("true || sh t.sh", False), ("sh other/t.sh", False), ("cat t.sh; true", False)):
+            with self.subTest(command=command):
+                ev = self.run_poc(f"import subprocess\nsubprocess.run({command!r}, shell=True)\nprint('BUG')\n",
+                                  target_text="true\n", name="t.sh", expect_output="BUG")
+                self.assertEqual(ev["target_exercised"], "subprocess" if started else "no", ev)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_node_is_not_killed_by_the_sandbox(self):
+        node = os.path.realpath(shutil.which("node"))
+        ev = self.run_poc(f"import subprocess\nprint(subprocess.run([{node!r}, 'a.js'], capture_output=True, text=True))\n",
+                          target_text="console.log('BU' + 'G')\n", name="a.js", expect_output="BUG")
+        self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
+    def test_signal_after_a_long_log_is_seen(self):
+        ev = self.run_poc("import app\nfor i in range(3000): print('attempt', i)\napp.safe()\nprint('BUG')\nprint('x' * 9000)\n",
+                          expect_output="BUG", line=2)
+        self.assertEqual(ev["verdict"], "VERIFIED", ev)
+        self.assertLess(len(ev["stdout"]), 6000)
+
+    def test_a_comment_between_methods_does_not_make_an_import_enough(self):
+        app = "class Account:\n    balance = 0\n\n    # withdraw has a race\n    def withdraw(self, n):\n        self.balance -= n\n"
+        ev = self.run_poc("import app\nprint('fine')\n", target_text=app, expect_output="OVERDRAFT", line=4)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("UNVERIFIED", "no"), ev)
+
+    def test_control_for_a_fault_in_module_level_code(self):
+        app = "import json\nLIMIT = json.loads('{}')['limit']\n\ndef unused():\n    return LIMIT\n"
+        ev = self.run_poc("import app\n", target_text=app, expect_output="KeyError", line=2,
+                          control=app.replace("['limit']", ".get('limit')"))
+        self.assertEqual((ev["verdict"], ev["control_verdict"]), ("VERIFIED", "REFUTED"), ev)
 
     @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
     def test_compiling_is_not_running_but_the_built_program_is(self):
@@ -523,7 +593,7 @@ class TestTargetMustRun(unittest.TestCase):
         ev = self.run_poc("import subprocess, sys\n"
                           "sys.exit(subprocess.run([sys.executable, 'app.py']).returncode)\n",
                           target_text="raise SystemExit('boom')\n", expect_output="boom", expect_fail=True)
-        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "subprocess"), ev)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "executed"), ev)
 
     @unittest.skipUnless(os.path.exists("/bin/sh"), "needs /bin/sh")
     def test_reading_a_non_python_target_is_not_running_it(self):
