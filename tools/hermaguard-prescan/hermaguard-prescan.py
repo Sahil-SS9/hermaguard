@@ -52,7 +52,7 @@ LANGUAGE_TOOLS = {
     ".ts": [
         {
             "name": "eslint",
-            "install_hint": "npm install -g eslint @typescript-eslint/parser @typescript-eslint/eslint-plugin",
+            "install_hint": "npm install -g eslint @typescript-eslint/parser typescript@5",
             "build_cmd": lambda files, tmpdir: _make_eslint_cmd(files, tmpdir, ".ts"),
             "parse": "_parse_eslint",
         },
@@ -69,7 +69,7 @@ LANGUAGE_TOOLS = {
     ".tsx": [
         {
             "name": "eslint",
-            "install_hint": "npm install -g eslint @typescript-eslint/parser @typescript-eslint/eslint-plugin",
+            "install_hint": "npm install -g eslint @typescript-eslint/parser typescript@5",
             "build_cmd": lambda files, tmpdir: _make_eslint_cmd(files, tmpdir, ".tsx"),
             "parse": "_parse_eslint",
         },
@@ -129,29 +129,44 @@ GENERIC_TOOLS = [
 ]
 
 
+# Works in ESLint 8.57, 9 and 10. Only near-certain faults are errors (HIGH, so
+# they can block a pull request); the rest depend on the project and are warnings.
+ESLINT_CONFIG = """\
+import { createRequire } from "node:module";
+const parserHome = %(home)s, typescript = %(typescript)s;
+const globals = {};
+for (const name of Object.getOwnPropertyNames(globalThis)) globals[name] = "readonly";
+for (const name of ["require", "module", "exports", "__dirname", "__filename", "window", "document",
+  "location", "history", "localStorage", "sessionStorage", "alert", "confirm", "requestAnimationFrame",
+  "cancelAnimationFrame", "getComputedStyle", "HTMLElement", "Element", "Node", "XMLHttpRequest", "FileReader",
+  "Image", "IntersectionObserver", "MutationObserver", "ResizeObserver", "self", "describe", "it", "test",
+  "expect", "beforeEach", "afterEach", "beforeAll", "afterAll", "jest"]) globals[name] = "writable";
+const languageOptions = { ecmaVersion: "latest", sourceType: "module", globals,
+  parserOptions: { ecmaFeatures: { jsx: true } } };
+if (typescript) languageOptions.parser = createRequire(parserHome)("@typescript-eslint/parser");
+export default [{
+  files: ["**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts}"],   // "**/*" alone does not select TypeScript
+  languageOptions,
+  linterOptions: { reportUnusedDisableDirectives: "off" },
+  rules: {
+    "no-dupe-keys": "error", "no-unsafe-finally": "error", "no-unsafe-negation": "error",
+    "no-unsafe-optional-chaining": "error",
+    "no-undef": typescript ? "off" : "warn", "no-unused-vars": typescript ? "off" : "warn",
+    "no-empty": "warn", "no-constant-condition": "warn", "no-prototype-builtins": "warn",
+    "require-atomic-updates": "warn",
+  },
+}];
+"""
+
+
 def _make_eslint_cmd(files, tmpdir, ext):
-    """Create a minimal ESLint config file for hermaguard-prescan and return the command."""
-    cfg_path = os.path.join(tmpdir, f"eslintrc-{ext.lstrip('.')}.json")
-    config = {
-        "env": {"es2021": True, "node": True},
-        "parser": "@typescript-eslint/parser" if ext in (".ts", ".tsx") else "espree",
-        "parserOptions": {"ecmaVersion": "latest"},
-        "plugins": ["@typescript-eslint"] if ext in (".ts", ".tsx") else [],
-        "rules": {
-            "no-unused-vars": "warn",
-            "no-undef": "error",
-            "no-empty": "error",
-            "no-unsafe-optional-chaining": "error",
-            "no-unsafe-negation": "error",
-            "no-unsafe-finally": "error",
-            "no-constant-condition": "error",
-            "no-dupe-keys": "error",
-            "no-prototype-builtins": "warn",
-            "require-atomic-updates": "error",
-        },
-    }
-    with open(cfg_path, "w") as f:
-        json.dump(config, f)
+    """Write an ESLint config into tmpdir (which must be private: ESLint runs it)
+    and return the command. The parser is looked up next to ESLint itself, since a
+    global install is not visible from another folder."""
+    cfg_path = os.path.join(tmpdir, f"eslint-{ext.lstrip('.')}.config.mjs")
+    home = os.path.realpath(find_tool("eslint") or cfg_path)
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        f.write(ESLINT_CONFIG % {"home": json.dumps(home), "typescript": json.dumps(ext in (".ts", ".tsx"))})
     return [
         "eslint", "-c", cfg_path, "-f", "json", "--no-error-on-unmatched-pattern", *files
     ]
@@ -253,6 +268,8 @@ def _parse_eslint(output: str) -> list:
     for file_entry in data:
         fname = file_entry.get("filePath", "")
         for msg in file_entry.get("messages", []):
+            if re.fullmatch(r"Definition for rule .* (was )?not found\.?", msg.get("message", "")):
+                continue                  # a comment names a plugin's rule, which this config does not load
             sev_map = {2: "HIGH", 1: "MEDIUM", 0: "LOW"}
             sev = sev_map.get(msg.get("severity", 0), "LOW")
             findings.append({
@@ -261,6 +278,7 @@ def _parse_eslint(output: str) -> list:
                 "severity": sev,
                 "file": fname,
                 "line": msg.get("line", 0),
+                "end_line": msg.get("endLine") or msg.get("line", 0),
                 "message": msg.get("message", ""),
                 "category": "quality",
             })
@@ -487,7 +505,8 @@ def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False,
         # the file list is last on every command these flags apply to
         cmd[-len(safe_files):-len(safe_files)] = extra
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
+                                env=dict(os.environ, ESLINT_USE_FLAT_CONFIG="true"))  # ESLint 8 needs telling
     except subprocess.TimeoutExpired:
         return f"{tool_def['name']} timed out", []
     except FileNotFoundError:
@@ -727,7 +746,8 @@ def run_prescan(files: list, restrict_tools: list | None = None,
                 for f in g["files"]:
                     failures.setdefault(f, []).append(f"{tool['name']} not installed")
                 continue
-            err, findings = run_tool(tool, g["files"], tempfile.gettempdir(), **mode)
+            with tempfile.TemporaryDirectory(prefix="hermaguard-prescan-") as scratch:
+                err, findings = run_tool(tool, g["files"], scratch, **mode)
             if err:
                 note_skipped(f"{tool['name']} ({err})")
                 for f in g["files"]:
@@ -744,7 +764,8 @@ def run_prescan(files: list, restrict_tools: list | None = None,
     generic_allowed = restrict_tools is None or "semgrep" in restrict_tools
     pending = [f for f in present if f in grouped and "semgrep" not in records[f]["examined_by"]]
     if generic_allowed and pending and find_tool("semgrep"):
-        err, findings = run_tool(GENERIC_TOOLS[0], pending, tempfile.gettempdir(), **mode)
+        with tempfile.TemporaryDirectory(prefix="hermaguard-prescan-") as scratch:
+            err, findings = run_tool(GENERIC_TOOLS[0], pending, scratch, **mode)
         if err:
             note_skipped(f"semgrep-generic ({err})")
             for f in pending:

@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -257,6 +258,73 @@ class UnreadableOutput(unittest.TestCase):
                            ("eslint", '[{"filePath": "a.x", "messages": []}]'), ("ruff", "[]")):
             with self.subTest(tool=name, text=text):
                 self.assertEqual(self.run_tool(name, text), (None, []))
+
+
+def eslint_with_parser():
+    """The real ESLint, when it and the TypeScript parser are installed together."""
+    path = os.environ.get("HERMAGUARD_TEST_ESLINT") or shutil.which("eslint")
+    home = Path(os.path.realpath(path)).parents[2] if path else None
+    return path if home and (home / "@typescript-eslint" / "parser").is_dir() else None
+
+
+class RealEslint(unittest.TestCase):
+    """The config was once one that current ESLint could not load, and every test used a stand-in."""
+
+    mod = load()
+
+    def scan(self, name, text, **mode):
+        with tempfile.TemporaryDirectory() as d:
+            old = os.getcwd()
+            os.chdir(d)
+            try:
+                Path(name).parent.mkdir(parents=True, exist_ok=True)
+                Path(name).write_text(text)
+                find = lambda n: eslint_with_parser() if n == "eslint" else None
+                with mock.patch.object(self.mod, "find_tool", side_effect=find):
+                    out = self.mod.run_prescan([name], restrict_tools=["eslint"], **mode)
+            finally:
+                os.chdir(old)
+        return out["stats"]["state"], [(f["rule_id"], f["severity"], f["line"]) for f in out["findings"]]
+
+    @unittest.skipUnless(eslint_with_parser(), "needs eslint and @typescript-eslint/parser")
+    def test_ordinary_files_scan_clean(self):
+        for name, text in (("a.js", "import fs from 'fs';\nconsole.log(fs, process.env.A, document.title);\n"),
+                           ("b.js", "const fs = require('fs');\nmodule.exports = { fs };\n"),
+                           ("c.js", "export const App = () => <div>{window.name}</div>;\n"),
+                           ("d.ts", "export interface A { x: number }\nexport const f = (a: A): string => String(a.x);\n"),
+                           ("e.tsx", "export const App = (p: { n: string }) => <b>{p.n}</b>;\n"),
+                           (".github/scripts/f.js", "export default 1;\n"),
+                           ("g.js", "// eslint-disable-next-line react-hooks/exhaustive-deps\nexport default 1;\n")):
+            with self.subTest(name=name):
+                self.assertEqual(self.scan(name, text), ("complete", []))
+
+    @unittest.skipUnless(eslint_with_parser(), "needs eslint and @typescript-eslint/parser")
+    def test_faults_are_found_and_broken_files_are_not_clean(self):
+        for name in ("a.js", "a.ts", "a.tsx"):
+            with self.subTest(name=name):
+                self.assertEqual(self.scan(name, "export const a = {\n  x: 1,\n  x: 2 };\n"),
+                                 ("complete", [("no-dupe-keys", "HIGH", 3)]))
+                self.assertNotEqual(self.scan(name, "const = {{;\n")[0], "complete")
+        hidden = "// eslint-disable-next-line no-dupe-keys\nexport const a = { x: 1, x: 2 };\n"
+        self.assertEqual(self.scan("a.js", hidden), ("complete", []))
+        self.assertEqual(self.scan("a.js", hidden, strict=True), ("complete", [("no-dupe-keys", "HIGH", 2)]))
+
+    def test_config_goes_in_a_private_folder(self):
+        folders = []
+        def fake(tool, files, tmpdir, **mode):
+            folders.append((tmpdir, os.stat(tmpdir).st_mode & 0o077))
+            return None, []
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.js")
+            Path(path).write_text("1;\n")
+            with mock.patch.object(self.mod, "find_tool", return_value="/x"), \
+                    mock.patch.object(self.mod, "run_tool", side_effect=fake):
+                self.mod.run_prescan([path])
+        self.assertTrue(folders)
+        for folder, others in folders:
+            self.assertNotEqual(folder, tempfile.gettempdir())
+            self.assertEqual(others, 0)
+            self.assertFalse(os.path.exists(folder))
 
 
 if __name__ == "__main__":

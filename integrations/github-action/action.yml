@@ -40,7 +40,8 @@ runs:
         # Best effort, but never silent: the scanner also reports which tools were missing.
         python3 -m pip install bandit ruff semgrep >/dev/null 2>&1 \
           || echo "::warning::could not install bandit/ruff/semgrep; the scan will be partial"
-        npm install -g eslint >/dev/null 2>&1 \
+        # Major versions are pinned: a new one can stop loading the config or the parser.
+        npm install -g eslint@10 @typescript-eslint/parser@8 typescript@5 >/dev/null 2>&1 \
           || echo "::warning::could not install eslint; JS/TS files will not be examined by it"
 
     - name: Select changed files
