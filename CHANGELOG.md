@@ -14,8 +14,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pull request removed findings. A second pass ignores them and counts what was
   hidden on changed lines.
 - **Security:** a `ruff.toml` or `[tool.ruff]` edit could silence ruff. The
-  second pass then runs ruff without the repository's settings.
-- A file bandit cannot parse makes the scan `partial` instead of `complete`.
+  second pass then runs ruff without the repository's settings. This covers
+  files those settings pull in with `extend`, whatever their name.
+- A file that bandit, Semgrep, gosec or ESLint could not parse, or output that is
+  not valid, makes the scan `partial` instead of `complete`.
+- The comment shows repository paths, not the runner's folders.
 - New pre-scan options: `--ignore-inline-suppressions`, `--ignore-repo-settings`.
 
 ### Added
@@ -27,7 +30,7 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed - verdicts and feedback that said more than was shown
 
 - **`VERIFIED` and `REFUTED` require that the target code ran.** A PoC that only
-  raised the expected error was `VERIFIED`. Verifier records made by older
+  raised the expected error, or only printed the file, was `VERIFIED`. Verifier records made by older
   versions are no longer admitted: re-run the PoC. New `--control` option.
 - **A finding cannot skip the gate by leaving out its class.** `--check-report`
   fails a version 2 report whose findings have no recognisable class id.
