@@ -28,7 +28,6 @@ with zero dependencies and can't be gamed by the payload it detects.
 
 Usage:
     hermaguard-sanitize.py --files a.py,b.ts --outdir /tmp/hermaguard/sanitized/
-    hermaguard-sanitize.py --diff change.diff --outdir /tmp/hermaguard/sanitized/
 """
 
 import argparse
