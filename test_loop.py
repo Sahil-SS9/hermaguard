@@ -192,6 +192,23 @@ class TestEndToEndLoop(unittest.TestCase):
 class TestRulesStayInTheirFile(unittest.TestCase):
     MESSAGE = "assert used in production"
 
+    def kept_files(self, rules, files):
+        findings = [{"file": f, "message": self.MESSAGE, "rule_id": "B101"} for f in files]
+        return [f["file"] for f in PRES.apply_suppression_rules(findings, rules)[0]]
+
+    def test_path_scope_does_not_cover_other_files_with_the_same_name(self):
+        rules = [{"pattern": "assert", "file_scope": "src/app.py"}]
+        files = ["src/app.py", "./src/app.py", "/ci/repo/src/app.py", "lib/app.py", "othersrc/app.py",
+                 "src/app.pyi"]
+        self.assertEqual(self.kept_files(rules, files), ["lib/app.py", "othersrc/app.py", "src/app.pyi"])
+
+    def test_bare_name_and_directory_scopes_still_work(self):
+        files = ["tests/a.py", "src/tests/b.py", "src/a.py", "mytests/c.py"]
+        self.assertEqual(self.kept_files([{"pattern": "assert", "file_scope": "tests/"}], files),
+                         ["src/a.py", "mytests/c.py"])
+        self.assertEqual(self.kept_files([{"pattern": "assert", "file_scope": "a.py"}], files),
+                         ["src/tests/b.py", "mytests/c.py"])
+
     def test_compiled_rules_keep_the_file_they_were_dismissed_in(self):
         with tempfile.TemporaryDirectory() as d:
             db, out = os.path.join(d, "fb.db"), os.path.join(d, "rules.yaml")

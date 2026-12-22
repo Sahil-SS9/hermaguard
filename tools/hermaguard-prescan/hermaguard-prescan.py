@@ -550,13 +550,25 @@ def _coerce_scalar(v: str):
     return v
 
 
+def _in_scope(path: str, scope: str) -> bool:
+    """A scope is a file path, a bare file name or a directory. Scanners report
+    paths relative or absolute, so match whole path segments from either end."""
+    path = "/" + path.replace("\\", "/").removeprefix("./").lstrip("/")
+    scope = scope.replace("\\", "/").removeprefix("./").strip("/")
+    if not scope:
+        return True
+    return (path.endswith("/" + scope)            # the file, or a bare name
+            or f"/{scope}/" in path)              # a directory
+
+
 def apply_suppression_rules(findings: list, rules: list) -> tuple[list, list]:
     """Filter findings against compiled suppression rules.
 
     A finding is suppressed when ALL of:
       - rule.pattern (case-insensitive substring) appears in the finding's
         message, AND
-      - rule.file_scope is empty or equals the finding's file basename/dir.
+      - rule.file_scope is empty, or names the finding's file or a directory
+        holding it (see _in_scope).
     Suppressed findings are dropped from the output and listed in stats.
     Returns (kept_findings, suppressed_findings).
     """
@@ -572,8 +584,7 @@ def apply_suppression_rules(findings: list, rules: list) -> tuple[list, list]:
             if not pat:
                 continue
             scope = str(r.get("file_scope", "") or "")
-            scope_ok = (not scope) or (scope and (scope in fname or os.path.basename(fname) == os.path.basename(scope)))
-            if pat in hay and scope_ok:
+            if pat in hay and _in_scope(fname, scope):
                 dropped = True
                 break
         if dropped:
