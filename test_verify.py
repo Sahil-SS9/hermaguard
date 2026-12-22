@@ -487,6 +487,24 @@ class TestTargetMustRun(unittest.TestCase):
                           target_text=source, name="t.c", expect_output="BUG")
         self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "subprocess"), ev)
 
+    def test_crash_in_a_thread_is_not_called_a_false_positive(self):
+        app = ("import threading\n"
+               "def work():\n    raise OSError('disk')\n"
+               "def start():\n    t = threading.Thread(target=work); t.start(); t.join()\n")
+        for expected in ({}, {"expect_output": "something else"}):
+            with self.subTest(expected=expected):
+                ev = self.run_poc("import app\napp.start()\n", target_text=app, expect_fail=True, **expected)
+                self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+                self.assertIn("traceback", ev["signal"])
+
+    def test_os_system_counts_only_when_it_runs_the_target(self):
+        for command, verdict in (("{sys.executable} app.py", "VERIFIED"), ("cat app.py", "UNVERIFIED"),
+                                 ("./no-such-dir/app.py", "UNVERIFIED")):
+            with self.subTest(command=command):
+                ev = self.run_poc(f"import os, sys\nos.system(f'{command}')\nprint('BUG')\n",
+                                  target_text="print('BUG')\n", expect_output="BUG")
+                self.assertEqual(ev["verdict"], verdict, ev)
+
     def test_a_poc_reusing_module_names_does_not_blind_the_check(self):
         ev = self.run_poc("import app\nos = sys = threading = None\napp.get_email(None)\n",
                           expect_output="TypeError", line=5)

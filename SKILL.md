@@ -344,7 +344,9 @@ python3 tools/hermaguard-verify/hermaguard-verify.py \
 
 **The PoC must run the code it accuses.** Import the target and call into the
 function holding the finding's `line`, or run the file (or a program compiled
-from it) as its own process with `subprocess`. A PoC that only raises the
+from it) as its own process with `subprocess` or `os.system`. With
+`multiprocessing`, use the `fork` start method: other methods start a fresh
+Python that the check cannot see. A PoC that only raises the
 expected error, re-implements the logic, or reads, checks or compiles the source
 gets UNVERIFIED, whatever it prints. Give `line` in `--finding` so the
 right function is checked. Where you have a fixed or base copy of the file, add

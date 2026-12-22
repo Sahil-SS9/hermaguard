@@ -24,7 +24,8 @@ Verdicts:
 "The target code ran" means: for a Python target, the function holding the
 finding's "line" was entered (any function when no line is given; the module
 when it has none), or a process that runs the file (or a program compiled from
-it) was started with subprocess. For other languages only the second applies.
+it) was started with subprocess or os.system. For other languages only the
+second applies.
 Reading, checking or compiling the file is not running it. This catches honest mistakes; it cannot stop a PoC written
 to fake it.
 
@@ -300,6 +301,16 @@ def _watch(paths, lines, in_function, name, marker):
         except Exception:
             pass                               # cannot tell: not counted
     subprocess.Popen.__init__ = launch
+    system = os.system
+    def shell_out(command):
+        status = system(command)
+        try:
+            if status >> 8 not in (126, 127) and _runs(command, name, built):
+                note("subprocess")
+        except Exception:
+            pass
+        return status
+    os.system = shell_out
     threading.settrace(trace)
     sys.settrace(trace)
 """
@@ -454,6 +465,11 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line) 
                 evidence["verdict"] = UNVERIFIED
                 evidence["signal"] = ("expected output seen, but the PoC exited cleanly and was expected to fail — "
                                       "nothing proven")
+            elif "Traceback (most recent call last)" in combined:
+                # e.g. a thread died and the main program still exited cleanly
+                evidence["verdict"] = UNVERIFIED
+                evidence["signal"] = ("the PoC exited cleanly but printed a traceback — read it: name the error "
+                                      "with --expect-output, or make the PoC fail on it")
             else:
                 evidence["verdict"] = REFUTED
                 evidence["signal"] = "expected signal NOT observed — likely false positive"
@@ -467,8 +483,9 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line) 
                 evidence["verdict"] = UNVERIFIED
                 evidence["signal"] = "clean run with no expectation specified — nothing proven"
         if exercised == "no" and evidence["verdict"] != UNVERIFIED:
-            evidence["signal"] = ("the target code never ran, so nothing about it is proven — "
-                                  "import and call it, or run the file")
+            evidence["signal"] = ("the target code was not seen to run, so nothing about it is proven — import and "
+                                  "call it, or run the file with subprocess (for multiprocessing, use the "
+                                  "'fork' start method)")
             evidence["verdict"] = UNVERIFIED
         return evidence
     finally:
