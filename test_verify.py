@@ -540,6 +540,58 @@ class TestTargetMustRun(unittest.TestCase):
         ev = self.run_poc("import app\nprint('fine')\n", target_text=app, expect_output="OVERDRAFT", line=4)
         self.assertEqual((ev["verdict"], ev["target_exercised"]), ("UNVERIFIED", "no"), ev)
 
+    AVERAGE = ("def average(items):\n    if not items:\n        return 0\n    total = sum(items)\n"
+               "    return total / (len(items) - 1)\n")
+
+    def test_refuted_needs_the_cited_line_to_run_without_an_error(self):
+        quiet = "import subprocess, sys\nsubprocess.run([sys.executable, '-c', 'import app; app.average([1])'], capture_output=True)\n"
+        for label, poc, verdict in (
+                ("returns before the line", "import app\napp.average([])\n", "UNVERIFIED"),
+                ("fails before the line", "import app\ntry:\n    app.average('ab')\nexcept TypeError:\n    pass\n", "UNVERIFIED"),
+                ("hides the very error", "import app\ntry:\n    app.average([1])\nexcept Exception:\n    pass\n", "UNVERIFIED"),
+                ("ignores a child's failure", quiet, "UNVERIFIED"),
+                ("error after a clean call", "import app\napp.average([1, 2])\ntry:\n    app.average([1])\nexcept Exception:\n    pass\n", "UNVERIFIED"),
+                ("runs the line cleanly", "import app\napp.average([1, 2, 3])\n", "REFUTED")):
+            with self.subTest(label):
+                ev = self.run_poc(poc, target_text=self.AVERAGE, expect_fail=True, expect_output="ZeroDivisionError", line=5)
+                self.assertEqual(ev["verdict"], verdict, ev)
+
+    def test_errors_handled_inside_the_function_can_still_be_refuted(self):
+        app = ("def parse(text):\n    try:\n        return int(text)\n    except ValueError:\n        return None\n"
+               "def each(items):\n    for item in iter(items):\n        yield item\n"
+               "def tidy(text):\n    try:\n        int(text)\n    except ValueError:\n        pass\n    finally:\n        text = ''\n")
+        for call, line in (("app.parse('x')", 3), ("list(app.each([1, 2]))", 8), ("app.tidy('x')", 11)):
+            with self.subTest(call):
+                ev = self.run_poc(f"import app\n{call}\n", target_text=app, expect_fail=True, line=line)
+                self.assertEqual(ev["verdict"], "REFUTED", ev)
+
+    def test_error_passing_through_a_finally_is_not_refuted(self):
+        app = "def f(x):\n    try:\n        return 1 / x\n    finally:\n        x = None\n"
+        ev = self.run_poc("import app\ntry:\n    app.f(0)\nexcept ZeroDivisionError:\n    pass\n", target_text=app,
+                          expect_fail=True, line=3)
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    def test_python_script_without_an_extension(self):
+        run = "import subprocess, sys\nr = subprocess.run([sys.executable, 'deploy'], capture_output=True, text=True)\nprint(r.stderr)\n"
+        for text, seen in (("#!/usr/bin/env python3\nraise ZeroDivisionError('boom')\n", "executed"),
+                           ("raise ZeroDivisionError('boom')\n", "subprocess")):
+            with self.subTest(text=text):
+                ev = self.run_poc(run, target_text=text, name="deploy", expect_output="ZeroDivisionError")
+                self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", seen), ev)
+
+    def test_faking_file_access_does_not_break_the_check(self):
+        app = "import os\ndef save(fd):\n    os.write(fd, b'x')\n    return True\n"
+        poc = ("import app\nfrom unittest import mock\n"
+               "with mock.patch('os.write', side_effect=OSError('disk full')), mock.patch('os.open', side_effect=OSError('x')):\n"
+               "    app.save(1)\n")
+        ev = self.run_poc(poc, target_text=app, expect_output="disk full", line=3)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "executed"), ev)
+
+    def test_watching_a_busy_function_stays_fast(self):
+        ev = self.run_poc("import app\nfor i in range(200000): app.step(i)\n", target_text="def step(n):\n    n += 1\n    return n\n",
+                          expect_fail=True, line=2)
+        self.assertEqual(ev["verdict"], "REFUTED", ev)
+
     def test_control_for_a_fault_in_module_level_code(self):
         app = "import json\nLIMIT = json.loads('{}')['limit']\n\ndef unused():\n    return LIMIT\n"
         ev = self.run_poc("import app\n", target_text=app, expect_output="KeyError", line=2,

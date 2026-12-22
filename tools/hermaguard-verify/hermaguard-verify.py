@@ -27,8 +27,9 @@ when it has none), in the PoC or in any Python it started. Start Python without
 -I or -E, or the check cannot see it. For other languages only the launch of
 the file, or of a program compiled from it, can be seen. A launch is weaker
 evidence: it gives VERIFIED only together with --expect-output, and never
-REFUTED. Reading, checking or compiling the file is not running it. This catches
-honest mistakes; it cannot stop a PoC written to fake it.
+REFUTED. A Python target is REFUTED only when the cited line itself ran and no
+error left the function. Reading, checking or compiling the file is not running
+it. This catches honest mistakes; it cannot stop a PoC written to fake it.
 
 Sandbox hardening (stdlib only, per-run):
   - cwd: throwaway temp dir
@@ -263,7 +264,7 @@ def _launches(args, target, cwd, built, depth=0):
         built.extend(real(p) for p in made)
         return False
     shell = re.fullmatch("(ba|da|z|k|a)?sh", program)
-    if not shell and not re.fullmatch("node|deno|bun|ruby|perl|php|lua[0-9.]*|Rscript|java|go|tsx|ts-node", program):
+    if not shell and not re.fullmatch("(python|pypy)[0-9.]*|node|deno|bun|ruby|perl|php|lua[0-9.]*|Rscript|java|go|tsx|ts-node", program):
         return False
     if program in ("go", "deno", "bun"):
         if rest[:1] != ["run"]:
@@ -277,42 +278,67 @@ def _launches(args, target, cwd, built, depth=0):
         if (shell and "n" in letters) or (program in ("perl", "ruby") and "c" in letters) or (
                 program == "php" and flag == "-l") or (program == "node" and flag in ("-c", "--check")):
             return False                   # syntax check only
-        if not shell and flag in ("-e", "-E", "--eval", "-p", "-r"):
+        if program.startswith(("python", "pypy")):
+            if flag in ("-c", "-m"):
+                return False
+        elif not shell and flag in ("-e", "-E", "--eval", "-p", "-r"):
             return False
-        rest = rest[2:] if flag in ("-o", "-cp", "-classpath") else rest[1:]
+        rest = rest[2:] if flag in ("-o", "-cp", "-classpath", "-W", "-X") else rest[1:]
     if not rest:
         return False
     if program == "java" and rest[0] == stem:
         return target.endswith(".java")
     return real(rest[0]) in [target] + built
 
-def _watch(target, lines, in_function, marker, folder):
+def _watch(target, traced, lines, in_function, cited, marker, folder):
     import os, subprocess, sys, threading  # local, so the PoC cannot rebind them
+    opened, write, close, realpath = os.open, os.write, os.close, os.path.realpath
     wanted, seen = None if lines is None else frozenset(lines), set()
     def note(kind):
         if kind not in seen:
             seen.add(kind)
-            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            os.write(fd, (kind + chr(10)).encode())
-            os.close(fd)
+            fd = opened(marker, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            write(fd, (kind + chr(10)).encode())
+            close(fd)
     started = subprocess.Popen.__init__
-    if target.endswith(".py"):
-        known = {}
+    if traced:
+        # Notes "executed" when the cited function runs, "reached" when the cited
+        # line does, and "raised" when an exception leaves that function.
+        from opcode import opname
+        known, relevant, failing = {}, {}, set()
         def is_target(name):
             if name not in known:
                 try:
-                    known[name] = not name.startswith("<") and os.path.realpath(name) == target
-                except Exception:
-                    known[name] = False
+                    known[name] = not name.startswith("<") and realpath(name) == target
+                except Exception:          # the PoC may be faking file access
+                    return False
             return known[name]
+        def matters(code):
+            if code not in relevant:
+                relevant[code] = wanted is None or (
+                    (not in_function or bool(code.co_flags & 1)) and any(n in wanted for _, _, n in code.co_lines()))
+            return relevant[code]
         def trace(frame, event, arg):
-            code = frame.f_code
-            if "executed" in seen or not is_target(code.co_filename):
-                return None
-            if wanted is None or (event == "line" and frame.f_lineno in wanted
-                                  and (not in_function or code.co_flags & 1)):
-                note("executed")
-                return None
+            if event == "call":
+                if len(seen) == 3 or not is_target(frame.f_code.co_filename) or not matters(frame.f_code):
+                    return None
+                if wanted is None:
+                    note("executed")
+            elif event == "line":
+                if wanted is None or frame.f_lineno in wanted:
+                    note("executed")
+                    if cited is None or frame.f_lineno in cited:
+                        note("reached")
+                if "reached" in seen:
+                    frame.f_trace_lines = False    # only exceptions matter now
+            elif event == "exception":
+                if not issubclass(arg[0], (StopIteration, StopAsyncIteration, GeneratorExit)):
+                    failing.add(id(frame))
+            elif event == "return" and id(frame) in failing:
+                failing.discard(id(frame))
+                # a normal exit ends on a return or yield instruction
+                if arg is None and not opname[frame.f_code.co_code[frame.f_lasti]].startswith(("RETURN", "YIELD")):
+                    note("raised")
             return trace
         def launch(self, args, *more, **options):
             env = options.get("env")
@@ -341,6 +367,37 @@ def _watch(target, lines, in_function, marker, folder):
         return status
     subprocess.Popen.__init__, os.system = launch, shell_out
 """
+
+
+def _is_python(path: str) -> bool:
+    if path.endswith(".py"):
+        return True
+    try:
+        with open(path, "rb") as fh:
+            first = fh.readline(200)
+    except OSError:
+        return False
+    return first.startswith(b"#!") and b"python" in first
+
+
+def _exact_lines(target_path: str, line) -> list | None:
+    """The lines of the one statement at `line` (for a compound statement, its
+    header), or None when that line holds nothing that shows up as running."""
+    try:
+        tree, line = ast.parse(Path(target_path).read_bytes()), int(line)
+    except (OSError, SyntaxError, ValueError, TypeError):
+        return None
+    holding = [n for n in ast.walk(tree) if isinstance(n, ast.stmt) and n.lineno <= line <= n.end_lineno]
+    if not holding:
+        return None
+    s = min(holding, key=lambda n: n.end_lineno - n.lineno)
+    silent = isinstance(s, (ast.Global, ast.Nonlocal)) or (
+        isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))
+    if silent or isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return None
+    inner = [n.lineno for n in ast.walk(s) if isinstance(n, ast.stmt) and n is not s]
+    end = max(s.lineno, min(inner) - 1) if inner else s.end_lineno
+    return list(range(s.lineno, end + 1)) if line <= end else None
 
 
 def _cited_lines(target_path: str, line) -> tuple:
@@ -408,14 +465,17 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line, 
         env, marker = {"PATH": SANDBOX_PATH}, os.path.join(tmpdir, ".hg-target-ran")
         # node, ASan and the like reserve far more address space than they use,
         # so a cap would kill them before the target runs.
-        cap_memory = not target_path or target_path.endswith(".py")
+        python = bool(target_path) and _is_python(target_path)
+        cap_memory = not target_path or python
         if target_path:
             staged = shutil.copy(target_path, os.path.join(tmpdir, os.path.basename(target_path)))
-            lines, in_function = (None, False) if any_code or not cap_memory else _cited_lines(staged, line)
+            lines, in_function = (None, False) if any_code or not python else _cited_lines(staged, line)
+            cited = _exact_lines(staged, line) if python else None
             folder = os.path.join(tmpdir, ".hg-watch")
             os.mkdir(folder)
             Path(folder, "sitecustomize.py").write_text(
-                f"{_WATCH}\n_watch({os.path.realpath(staged)!r}, {lines!r}, {in_function!r}, {marker!r}, {folder!r})\n",
+                f"{_WATCH}\n_watch({os.path.realpath(staged)!r}, {python!r}, {lines!r}, {in_function!r}, {cited!r}, "
+                f"{marker!r}, {folder!r})\n",
                 encoding="utf-8")
             env["PYTHONPATH"] = folder
 
@@ -447,7 +507,7 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line, 
             stderr = _truncate((e.stderr or b"").decode() if isinstance(e.stderr, bytes) else (e.stderr or ""))
             timed_out = True
 
-        exercised = None
+        exercised, notes = None, []
         if target_path:
             try:
                 notes = Path(marker).read_text().split()
@@ -533,6 +593,12 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line, 
                 evidence["signal"] = ("the file was started, but nothing shows the cited code ran — name what the "
                                       "fault prints with --expect-output")
             evidence["verdict"] = UNVERIFIED
+        elif exercised == "executed" and evidence["verdict"] == REFUTED and (
+                "raised" in notes or "reached" not in notes):
+            evidence["verdict"] = UNVERIFIED
+            evidence["signal"] = ("expected signal not observed, but an error left the cited code — check whether the "
+                                  "PoC hid it" if "raised" in notes else
+                                  "the cited line itself never ran, so this says nothing about it")
         evidence["clean"] = (not failed and not matched and exercised != "no"
                              and "Traceback (most recent call last)" not in combined)
         return evidence
