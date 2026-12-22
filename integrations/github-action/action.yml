@@ -67,13 +67,19 @@ runs:
         set +e
         # Suppression rules come from the base revision (written by `select`);
         # without that file no rules apply, whatever the checkout contains.
-        python3 "$GITHUB_ACTION_PATH/../../tools/hermaguard-prescan/hermaguard-prescan.py" \
-          --files-from "$RUNNER_TEMP/hermaguard/files.list" \
-          --rules "$RUNNER_TEMP/hermaguard/rules.yaml" \
-          --output "$RUNNER_TEMP/hermaguard/prescan.json" \
+        scan() {
+          python3 "$GITHUB_ACTION_PATH/../../tools/hermaguard-prescan/hermaguard-prescan.py" \
+            --files-from "$RUNNER_TEMP/hermaguard/files.list" \
+            --rules "$RUNNER_TEMP/hermaguard/rules.yaml" "$@"
+        }
+        scan --output "$RUNNER_TEMP/hermaguard/prescan.json" \
           >"$RUNNER_TEMP/hermaguard/scan.log" 2>&1
         echo "$?" >"$RUNNER_TEMP/hermaguard/scan_exit"
         cat "$RUNNER_TEMP/hermaguard/scan.log"
+        # Second pass without inline suppressions, so a comment added by the
+        # change cannot silently remove a finding.
+        scan --ignore-inline-suppressions --output "$RUNNER_TEMP/hermaguard/prescan_strict.json" \
+          >"$RUNNER_TEMP/hermaguard/scan_strict.log" 2>&1
         exit 0
 
     - name: Summarise result and decide

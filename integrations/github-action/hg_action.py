@@ -20,6 +20,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -36,6 +37,7 @@ RULES_PATHS = (".kensei/hermaguard-rules.yaml", "hermaguard-rules.yaml")
 SCANNER_SETTINGS = ("*hermaguard-rules.yaml", "*hermaguard.yaml", "*ruff.toml", "*pyproject.toml",
                     "*.bandit", "*.semgrepignore", "*.eslintrc*", "*eslint.config.*",
                     "*.gosec*", "*clippy.toml")
+HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", re.M)
 
 
 def parse_patterns(raw: str) -> list[str]:
@@ -120,6 +122,20 @@ def changed_names(base: str, head: str) -> list[tuple[str | None, str]]:
     return pairs
 
 
+def added_lines(base: str, head: str, old: str | None, path: str) -> list[int]:
+    """Line numbers in `path` at head that this change added or edited."""
+    paths = [p for p in (old, path) if p]
+    # --text: a .gitattributes entry must not be able to hide which lines changed
+    raw = git_output("--literal-pathspecs", "diff", "-M", "-U0", "--no-color", "--text",
+                     "--no-textconv", "--no-ext-diff", base, head, "--", *paths)
+    if raw is None:
+        raise RuntimeError("git diff failed while reading changed lines")
+    lines: list[int] = []
+    for start, count in HUNK.findall(raw.decode("utf-8", "replace")):
+        lines.extend(range(int(start), int(start) + int(count or 1)))
+    return lines
+
+
 def classify(changed: list[str], patterns: list[str], max_files: int) -> dict:
     in_scope, skipped_pattern, not_scannable = [], [], []
     for path in changed:
@@ -163,7 +179,12 @@ def cmd_select(env) -> int:
 
     scan_list = [] if manifest["over_cap"] else manifest["in_scope"]
     manifest["rules_source"] = rules_from_base(base, work / "rules.yaml")
-    pairs = changed_names(base, head)
+    # Scanners read the checkout, which on pull_request is a merge commit whose
+    # line numbers can differ from `head`. Compare the base with what is scanned.
+    scanned = (git_output("rev-parse", "HEAD") or head.encode()).decode().strip()
+    pairs = changed_names(base, scanned)
+    old_name = {new: old for old, new in pairs}
+    manifest["added_lines"] = {p: added_lines(base, scanned, old_name.get(p), p) for p in scan_list}
     manifest["settings_edited"] = sorted({
         p for pair in pairs for p in pair
         if p and any(fnmatch.fnmatchcase(p, pat) for pat in SCANNER_SETTINGS)})
@@ -236,6 +257,27 @@ def norm_severity(raw) -> str:
     return sev if sev in SEVERITIES else "LOW"
 
 
+def repo_path(name) -> str:
+    """Scanners report ./a.py, a.py or an absolute path; make them comparable."""
+    return os.path.relpath(os.path.realpath(str(name)), os.path.realpath(os.getcwd()))
+
+
+def hidden_by_comments(report: dict, strict: dict, added: dict) -> tuple[list, list]:
+    """Findings only the comment-ignoring scan sees, split into those on lines
+    this change added and those that were hidden before it."""
+    def key(f):
+        return (f.get("tool"), f.get("rule_id"), repo_path(f.get("file", "")), f.get("line"))
+
+    seen = {key(f) for f in report["findings"]}
+    new, old = [], []
+    for f in strict["findings"]:
+        if key(f) in seen:
+            continue
+        lines = set(added.get(repo_path(f.get("file", "")), []))
+        (new if f.get("line") in lines else old).append(f)
+    return [dict(f, hidden_by_new_comment=True) for f in new], old
+
+
 def count_by_severity(findings: list) -> dict:
     counts = {s: 0 for s in SEVERITIES}
     for f in findings:
@@ -262,9 +304,9 @@ def decide(state: str, counts: dict, block_on: str, prescan_enabled: bool) -> tu
     return 0, f"Not blocking: no {'+'.join(threshold)} findings in a completed scan.{note}"
 
 
-def render_comment(*, state, reason, manifest, report, counts, decision_text, tool_exit) -> str:
+def render_comment(*, state, reason, manifest, report, findings, hidden_before, counts,
+                   decision_text, tool_exit) -> str:
     stats = (report or {}).get("stats", {})
-    findings = (report or {}).get("findings", [])
     headline = {
         "complete": "Complete" if not findings else f"Complete - {len(findings)} finding(s)",
         "partial": "PARTIAL - this is not a clean result",
@@ -287,6 +329,11 @@ def render_comment(*, state, reason, manifest, report, counts, decision_text, to
         f"| Tools skipped | {safe('; '.join(stats.get('tools_skipped', [])) or 'none', 240)} |",
         f"| Result state | `{state}` |",
     ]
+    hidden_now = sum(1 for f in findings if f.get("hidden_by_new_comment"))
+    if hidden_now:
+        lines.append(f"| Hidden by comments on lines this change adds (counted) | {hidden_now} |")
+    if hidden_before:
+        lines.append(f"| Hidden by comments on other lines (not counted) | {len(hidden_before)} |")
     if stats.get("suppressed_findings"):
         lines.append(f"| Suppressed by rules from the base revision | {int(stats['suppressed_findings'])} |")
     if tool_exit not in (None, ""):
@@ -321,7 +368,9 @@ def render_comment(*, state, reason, manifest, report, counts, decision_text, to
             lines.append(f"### {sev} ({len(items)})")
             for f in items[:PER_SEVERITY_CAP]:
                 lines.append(f"- `{safe(f.get('file', '?'), 120)}:{safe(f.get('line', '?'), 10)}` - "
-                             f"**{safe(f.get('tool', '?'), 30)}** {safe(f.get('message', ''))}")
+                             f"**{safe(f.get('tool', '?'), 30)}** {safe(f.get('message', ''))}"
+                             + (" _(hidden by a comment, on a line this change adds)_"
+                                if f.get("hidden_by_new_comment") else ""))
             if len(items) > PER_SEVERITY_CAP:
                 lines.append(f"- ...{len(items) - PER_SEVERITY_CAP} more {sev} finding(s) not shown (cap {PER_SEVERITY_CAP} per severity).")
             lines.append("")
@@ -363,10 +412,27 @@ def cmd_report(env) -> int:
     if block_note:
         reason = f"{reason}; {block_note}" if reason else block_note
 
-    findings = report["findings"] if report else []
+    findings = list(report["findings"]) if report else []
+    hidden_before: list = []
+    if report:
+        strict, strict_problem = load_report(work / "prescan_strict.json", scan_list)
+        if not strict_problem:
+            failed = (set(strict["stats"].get("tools_skipped", []))
+                      - set(report["stats"].get("tools_skipped", [])))
+            if failed:
+                strict_problem = "second pass skipped " + "; ".join(sorted(failed))
+        if strict_problem:
+            if state == "complete":
+                state = "partial"
+            note = f"could not check whether suppression comments hide findings: {strict_problem}"
+            reason = f"{reason}; {note}" if reason else note
+        else:
+            hidden_now, hidden_before = hidden_by_comments(report, strict, manifest.get("added_lines", {}))
+            findings += hidden_now
     counts = count_by_severity(findings)
     code, decision_text = decide(state, counts, block_on, prescan_enabled)
     comment = render_comment(state=state, reason=reason, manifest=manifest, report=report,
+                             findings=findings, hidden_before=hidden_before,
                              counts=counts, decision_text=decision_text, tool_exit=tool_exit)
     (work / "comment.md").write_text(comment, encoding="utf-8")
     (work / "decision.json").write_text(json.dumps({

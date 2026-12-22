@@ -402,7 +402,17 @@ def _safe_tool_files(files: list) -> list:
             for path in files]
 
 
-def run_tool(tool_def: dict, files: list, tmpdir: str) -> tuple[str | None, list]:
+# Flags that make each tool report findings a source comment asked it to skip.
+STRICT_FLAGS = {
+    "bandit": ["--ignore-nosec"],
+    "ruff": ["--ignore-noqa"],
+    "semgrep": ["--disable-nosem"],
+    "eslint": ["--no-inline-config"],
+    "gosec": ["-nosec"],
+}
+
+
+def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False) -> tuple[str | None, list]:
     """Run a single tool. Returns (None, [findings]) on success or (error_msg, []) on failure."""
     if not files:
         return f"no files for {tool_def['name']}", []
@@ -411,10 +421,14 @@ def run_tool(tool_def: dict, files: list, tmpdir: str) -> tuple[str | None, list
     if not tool_path:
         return f"{tool_def['name']} not installed ({tool_def.get('install_hint', '')})", []
 
-    cmd = tool_def["build_cmd"](_safe_tool_files(files), tmpdir)
+    safe_files = _safe_tool_files(files)
+    cmd = tool_def["build_cmd"](safe_files, tmpdir)
     if not cmd:
         return f"{tool_def['name']} produced an empty command", []
     cmd[0] = tool_path
+    if strict and tool_def["name"] in STRICT_FLAGS:
+        # the file list is last on every command these flags apply to
+        cmd[-len(safe_files):-len(safe_files)] = STRICT_FLAGS[tool_def["name"]]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
@@ -584,7 +598,8 @@ def derive_state(*, requested: int, in_scope: int, examined_in_scope: int,
 
 
 def run_prescan(files: list, restrict_tools: list | None = None,
-                rules_path: str | None = None, check_exists: bool = True) -> dict:
+                rules_path: str | None = None, check_exists: bool = True,
+                strict: bool = False) -> dict:
     """Main entry point. Run all applicable tools on given files.
 
     Returns the output dict. `stats.state` says how far the result can be
@@ -629,6 +644,8 @@ def run_prescan(files: list, restrict_tools: list | None = None,
         if entry not in tools_skipped:
             tools_skipped.append(entry)
 
+    mode = {"strict": True} if strict else {}
+
     # Language tools, one run per (tool, extension) so no group is dropped.
     for ext, g in groups.items():
         for tool in g["tools"]:
@@ -638,7 +655,7 @@ def run_prescan(files: list, restrict_tools: list | None = None,
                 for f in g["files"]:
                     failures.setdefault(f, []).append(f"{tool['name']} not installed")
                 continue
-            err, findings = run_tool(tool, g["files"], tempfile.gettempdir())
+            err, findings = run_tool(tool, g["files"], tempfile.gettempdir(), **mode)
             if err:
                 note_skipped(f"{tool['name']} ({err})")
                 for f in g["files"]:
@@ -654,7 +671,7 @@ def run_prescan(files: list, restrict_tools: list | None = None,
     generic_allowed = restrict_tools is None or "semgrep" in restrict_tools
     pending = [f for f in present if f in grouped and "semgrep" not in records[f]["examined_by"]]
     if generic_allowed and pending and find_tool("semgrep"):
-        err, findings = run_tool(GENERIC_TOOLS[0], pending, tempfile.gettempdir())
+        err, findings = run_tool(GENERIC_TOOLS[0], pending, tempfile.gettempdir(), **mode)
         if err:
             note_skipped(f"semgrep-generic ({err})")
             for f in pending:
@@ -751,6 +768,10 @@ def main():
         help="Path to compiled suppression rules (hermaguard-compile-rules output). Default: .kensei/hermaguard-rules.yaml or hermaguard-rules.yaml in cwd."
     )
     parser.add_argument(
+        "--ignore-inline-suppressions", action="store_true",
+        help="Report findings that source comments (nosec, noqa, nosemgrep, eslint-disable) ask tools to skip."
+    )
+    parser.add_argument(
         "--version", action="version", version=f"%(prog)s {VERSION}"
     )
     args = parser.parse_args()
@@ -777,7 +798,8 @@ def main():
         }
     else:
         restrict = [t.strip() for t in args.tools.split(",")] if args.tools else None
-        output = run_prescan(files, restrict, rules_path=args.rules)
+        output = run_prescan(files, restrict, rules_path=args.rules,
+                             strict=args.ignore_inline_suppressions)
 
     # Write output
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)

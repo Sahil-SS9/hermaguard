@@ -27,6 +27,23 @@ BANDIT_STUB = ('#!/bin/sh\nif [ -n "$HG_STUB_BANDIT_JSON" ]; then cat "$HG_STUB_
 
 SCANNER_MODES = ("real", "absent", "no_report", "garbage", "fixed")
 
+# bandit stand-in that behaves like bandit about `# nosec`: a line with
+# os.system( is reported unless it carries the marker and the caller did not
+# pass --ignore-nosec.
+NOSEC_BANDIT_STUB = """#!/usr/bin/env python3
+import json, sys
+strict = "--ignore-nosec" in sys.argv
+files = [a for a in sys.argv[1:] if a.endswith(".py")]
+results = []
+for name in files:
+    for number, line in enumerate(open(name), 1):
+        if "os.system(" in line and (strict or "# nosec" not in line):
+            results.append({"test_id": "B605", "issue_severity": "HIGH", "filename": "./" + name,
+                            "line_number": number, "issue_text": "shell injection"})
+print(json.dumps({"results": results}))
+"""
+
+
 def tool_on_system(name):
     return any(os.path.isfile(f"{d}/{name}") for d in ("/usr/bin", "/usr/local/bin"))
 
@@ -90,13 +107,22 @@ class ActionHarness(unittest.TestCase):
             target.write_text(
                 "import sys, json\nout = sys.argv[sys.argv.index('--output') + 1]\n"
                 f"open(out, 'w').write({json.dumps(json.dumps(fixed_report))})\nsys.exit(0)\n")
+        elif scanner_mode == "first_pass_only":
+            report = {"findings": [], "files": [{"path": "a.py", "status": "examined", "examined_by": ["ruff"]}],
+                      "stats": {"state": "complete", "tools_run": ["ruff"], "tools_skipped": [],
+                                "files_examined": 1}}
+            target.write_text(
+                "import sys\nif '--ignore-inline-suppressions' in sys.argv: sys.exit(0)\n"
+                "out = sys.argv[sys.argv.index('--output') + 1]\n"
+                f"open(out, 'w').write({json.dumps(json.dumps(report))})\n")
         # "absent": leave the scanner out entirely
         return tree / "integrations" / "github-action"
 
     def run_case(self, changed, *, scanner_mode="real", tools=("ruff", "bandit"),
                  block_on="HIGH", max_files="50", skip="*.test.*,*.spec.*,*.md,*.json,*.yaml",
                  prescan_enabled="true", push_event=False, bandit_json=None,
-                 fixed_report=None, extra_env=None):
+                 fixed_report=None, extra_env=None, bandit_stub=BANDIT_STUB, ruff_stub=RUFF_STUB,
+                 base_moves_on=None):
         self.base = self.git("rev-parse", "HEAD").strip()
         shutil.rmtree(self.tmp / "runner_temp", ignore_errors=True)
         for name, content in changed.items():
@@ -106,9 +132,18 @@ class ActionHarness(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "change")
         head = self.git("rev-parse", "HEAD").strip()
+        if base_moves_on:
+            # what actions/checkout gives a pull_request: the change merged into a newer base
+            self.git("checkout", "-q", "--detach", self.base)
+            for name, content in base_moves_on.items():
+                (self.repo / name).write_text(content)
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "base moves on")
+            self.base = self.git("rev-parse", "HEAD").strip()
+            self.git("merge", "-q", "--no-ff", "-m", "merge", head)
 
         for t in tools:
-            self.make_stub(t, RUFF_STUB if t == "ruff" else BANDIT_STUB)
+            self.make_stub(t, ruff_stub if t == "ruff" else bandit_stub)
         action_dir = self.build_action_tree(scanner_mode, fixed_report)
         runner_temp = self.tmp / "runner_temp"
         runner_temp.mkdir(exist_ok=True)
@@ -354,6 +389,55 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
         r = self.run_case({"a.py": self.VULN}, bandit_json=self.high())
         self.assertEqual(r.exit_code, 0, r.comment)
         self.assertIn("Suppressed by rules from the base revision | 1", r.comment)
+
+    def test_suppression_comment_added_by_the_change_still_counts(self):
+        r = self.run_case({"a.py": "import os\nos.system(input())  # nosec\n"},
+                          bandit_stub=NOSEC_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 1, r.comment)
+        self.assertIn("on a line this change adds", r.comment)
+        self.assertNotIn("No issues found", r.comment)
+
+    def test_suppression_comment_already_on_the_base_does_not_block(self):
+        self.commit_to_base({"a.py": "import os\nos.system(input())  # nosec\n"})
+        r = self.run_case({"a.py": "import os\nos.system(input())  # nosec\nx = 1\n"},
+                          bandit_stub=NOSEC_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 0, r.comment)
+        self.assertIn("on other lines (not counted) | 1", r.comment)
+
+    def test_renaming_a_file_does_not_make_old_comments_new(self):
+        body = "import os\nos.system(input())  # nosec\n" + "".join(f"v{i} = {i}\n" for i in range(20))
+        self.commit_to_base({"old_name.py": body})
+        self.git("mv", "old_name.py", "new_name.py")
+        r = self.run_case({"new_name.py": body + "y = 2\n"}, bandit_stub=NOSEC_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 0, r.comment)
+
+    def test_new_comment_still_counts_when_the_base_branch_has_moved(self):
+        # On pull_request events the checkout is a merge of the change into the
+        # base branch, so line numbers can differ from the change's own branch.
+        body = "import os\n" + "".join(f"v{i} = {i}\n" for i in range(10))
+        self.commit_to_base({"a.py": body})
+        r = self.run_case({"a.py": body + "os.system(input())  # nosec\n"}, bandit_stub=NOSEC_BANDIT_STUB,
+                          base_moves_on={"a.py": "import re\nimport sys\nimport json\n" + body})
+        self.assertEqual(r.exit_code, 1, r.comment)
+        self.assertIn("on a line this change adds", r.comment)
+
+    def test_marking_a_file_binary_does_not_make_new_comments_old(self):
+        r = self.run_case({"a.py": "import os\nos.system(input())  # nosec\n", ".gitattributes": "a.py -diff\n"},
+                          bandit_stub=NOSEC_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 1, r.comment)
+        self.assertIn("on a line this change adds", r.comment)
+
+    def test_tool_failing_only_on_the_second_scan_is_not_clean(self):
+        stub = "#!/bin/sh\ncase \"$*\" in *--ignore-noqa*) echo boom >&2; exit 2;; esac\necho '[]'\n"
+        r = self.run_case({"a.py": "x = 1\n"}, ruff_stub=stub)
+        self.assertEqual((r.state, r.exit_code), ("partial", 1), r.comment)
+        self.assertNotIn("No issues found", r.comment)
+
+    def test_result_is_not_clean_when_the_second_scan_is_missing(self):
+        r = self.run_case({"a.py": "x = 1\n"}, scanner_mode="first_pass_only")
+        self.assertEqual((r.state, r.exit_code), ("partial", 1), r.comment)
+        self.assertNotIn("No issues found", r.comment)
+
 
 if __name__ == "__main__":
     unittest.main()
