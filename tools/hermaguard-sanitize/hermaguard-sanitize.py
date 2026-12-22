@@ -269,9 +269,14 @@ def sanitize_files(files: list, outdir: str) -> dict:
         sanitized, manifest = sanitize_text(text, lang)
         for e in manifest:
             e["file"] = str(p)
-        all_manifest.extend(manifest)
-        # write sanitized copy
+        # write sanitized copy, but never over a source file and never through a
+        # link that leads out of the output folder
         out_path = _copy_path(outdir, f)
+        root, real = os.path.realpath(outdir), os.path.realpath(out_path)
+        if real == os.path.realpath(f) or not real.startswith(root.rstrip(os.sep) + os.sep):
+            skipped.append(f)
+            continue
+        all_manifest.extend(manifest)
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         Path(out_path).write_text(sanitized)
         written.append({"original": str(p), "sanitized": out_path,
@@ -301,7 +306,7 @@ def main():
     print(f"sanitize: {out['stats']['files']} files, {out['stats']['neutralized']} "
           f"instruction-shaped/decoy items neutralized → {args.outdir}/sanitize-manifest.json")
     if out["skipped"]:
-        print(f"sanitize: NOT COPIED (unreadable): {', '.join(out['skipped'])}")
+        print(f"sanitize: NOT COPIED (unreadable, or the copy would overwrite another file): {', '.join(out['skipped'])}")
     return 0
 
 
