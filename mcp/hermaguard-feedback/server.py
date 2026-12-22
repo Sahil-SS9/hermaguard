@@ -195,6 +195,7 @@ def tool_list_tools(conn):
                 "type": "object",
                 "properties": {
                     "finding_id": {"type": "string", "description": "Finding ID (e.g., HG-001)"},
+                    "run_id": {"type": "string", "description": "Run the finding belongs to. Default: the latest run with this ID."},
                     "action": {"type": "string", "enum": ["fixed", "dismissed-false-positive", "dismissed-not-relevant", "accepted-deferred"]},
                     "note": {"type": "string", "description": "Optional note explaining the action"},
                 },
@@ -294,13 +295,29 @@ def tool_record_findings(conn, args):
 
     for f in findings_list:
         fid = f.get("id", str(uuid.uuid4())[:8])
+        # Finding ids restart every run. Keep the plain id for its first run and
+        # prefix later ones, so one run never overwrites another's history.
+        owner = conn.execute("SELECT run_id FROM findings WHERE finding_id = ?", (fid,)).fetchone()
+        if owner and owner["run_id"] != run_id:
+            fid = f"{run_id}/{fid}"
         cross = ",".join(f.get("cross_agent_agreement", [])) if f.get("cross_agent_agreement") else ""
+        # Recording a run again keeps the feedback, unless the finding changed.
         conn.execute(
-            """INSERT OR REPLACE INTO findings
+            """INSERT INTO findings
                (finding_id, run_id, severity, source_agent, cross_agent_agreement,
                 file_path, line_range, trigger_condition, consequence, recommendation,
                 source_prescan, prescan_tool, prescan_rule, status)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
+               ON CONFLICT(finding_id) DO UPDATE SET
+                 severity = excluded.severity, source_agent = excluded.source_agent,
+                 cross_agent_agreement = excluded.cross_agent_agreement,
+                 line_range = excluded.line_range, consequence = excluded.consequence,
+                 recommendation = excluded.recommendation, source_prescan = excluded.source_prescan,
+                 prescan_tool = excluded.prescan_tool, prescan_rule = excluded.prescan_rule,
+                 status = CASE WHEN findings.trigger_condition IS excluded.trigger_condition
+                                AND findings.file_path IS excluded.file_path
+                               THEN findings.status ELSE 'open' END,
+                 file_path = excluded.file_path, trigger_condition = excluded.trigger_condition""",
             (
                 fid, run_id,
                 f.get("severity", "UNKNOWN"),
@@ -322,17 +339,26 @@ def tool_record_findings(conn, args):
 
 
 def tool_accept_finding(conn, args):
-    fid = args["finding_id"]
+    requested = args["finding_id"]
     action = args["action"]
     note = args.get("note", "")
 
     now = datetime.now(timezone.utc).isoformat()
 
-    # Update finding status
-    cursor = conn.execute("UPDATE findings SET status = ?, status_updated_at = ?, status_note = ? WHERE finding_id = ?",
-                          (action, now, note, fid))
-    if cursor.rowcount == 0:
-        return {"error": f"Finding {fid} not found"}
+    # The id as stored, or the plain id within a later run; newest run first.
+    matches = conn.execute(
+        """SELECT f.finding_id, f.run_id FROM findings f LEFT JOIN runs r USING (run_id)
+           WHERE (f.finding_id = :id OR f.finding_id = f.run_id || '/' || :id)
+             AND (:run IS NULL OR f.run_id = :run)
+           ORDER BY r.timestamp DESC, f.rowid DESC""",
+        {"id": requested, "run": args.get("run_id")},
+    ).fetchall()
+    if not matches:
+        return {"error": f"Finding {requested} not found"}
+    fid, run_id = matches[0]["finding_id"], matches[0]["run_id"]
+
+    conn.execute("UPDATE findings SET status = ?, status_updated_at = ?, status_note = ? WHERE finding_id = ?",
+                 (action, now, note, fid))
 
     # Record acceptance event
     conn.execute(
@@ -367,7 +393,10 @@ def tool_accept_finding(conn, args):
                 )
 
     conn.commit()
-    return {"status": "recorded", "finding_id": fid, "action": action}
+    result = {"status": "recorded", "finding_id": fid, "run_id": run_id, "action": action}
+    if len(matches) > 1:
+        result["note"] = f"{len(matches)} runs have {requested}; applied to the latest. Pass run_id to choose."
+    return result
 
 
 def tool_query_agent_precision(conn, args):

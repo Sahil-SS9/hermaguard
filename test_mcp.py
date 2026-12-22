@@ -218,5 +218,53 @@ class TestE2EStdio(unittest.TestCase):
             self.assertTrue(os.path.isfile(db))
 
 
+class TestHistoryAndScope(unittest.TestCase):
+    """Finding ids restart every run."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        saved = MCP.DB_PATH
+        MCP.DB_PATH = os.path.join(self.tmp.name, "fb.db")
+        self.conn = MCP.get_db()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.conn.close)
+        self.addCleanup(setattr, MCP, "DB_PATH", saved)
+
+    def record(self, run_id, when, trigger="unchecked input", file="src/app.py", fid="HG-001"):
+        report = {"meta": {"timestamp": when},
+                  "findings": [{"id": fid, "severity": "LOW", "source_agent": "edge-case-hunter",
+                                "file": file, "trigger_condition": trigger}]}
+        MCP.tool_record_findings(self.conn, {"run_id": run_id, "findings_json": json.dumps(report)})
+
+    def dismiss(self, finding_id="HG-001", **extra):
+        return MCP.tool_accept_finding(
+            self.conn, dict({"finding_id": finding_id, "action": "dismissed-false-positive"}, **extra))
+
+    def findings_of(self, run_id):
+        return MCP.tool_get_run(self.conn, {"run_id": run_id})["findings"]
+
+    def test_same_id_in_a_later_run_does_not_overwrite(self):
+        self.record("r1", "2026-01-01", trigger="first problem")
+        self.record("r2", "2026-01-02", trigger="second problem")
+        self.assertEqual([f["trigger_condition"] for f in self.findings_of("r1")], ["first problem"])
+        self.assertEqual([f["trigger_condition"] for f in self.findings_of("r2")], ["second problem"])
+
+    def test_dismissal_goes_to_the_latest_run_unless_one_is_named(self):
+        self.record("r1", "2026-01-01")
+        self.record("r2", "2026-01-02")
+        self.assertEqual(self.dismiss()["run_id"], "r2")
+        self.assertEqual(self.findings_of("r1")[0]["status"], "open")
+        self.assertEqual(self.dismiss(run_id="r1")["run_id"], "r1")
+        self.assertEqual(self.findings_of("r1")[0]["status"], "dismissed-false-positive")
+
+    def test_recording_a_run_again_keeps_its_dismissals(self):
+        self.record("r1", "2026-01-01")
+        self.dismiss()
+        self.record("r1", "2026-01-01")
+        self.assertEqual(self.findings_of("r1")[0]["status"], "dismissed-false-positive")
+        self.record("r1", "2026-01-01", trigger="a different problem under the same id")
+        self.assertEqual(self.findings_of("r1")[0]["status"], "open")
+
+
 if __name__ == "__main__":
     unittest.main()
