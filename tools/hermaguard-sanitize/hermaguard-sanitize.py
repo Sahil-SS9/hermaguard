@@ -258,6 +258,7 @@ def sanitize_files(files: list, outdir: str) -> dict:
     all_manifest = []
     written = []
     skipped = []
+    sources = {os.path.realpath(f) for f in files}
     for f in files:
         p = Path(f)
         try:
@@ -273,7 +274,7 @@ def sanitize_files(files: list, outdir: str) -> dict:
         # link that leads out of the output folder
         out_path = _copy_path(outdir, f)
         root, real = os.path.realpath(outdir), os.path.realpath(out_path)
-        if real == os.path.realpath(f) or not real.startswith(root.rstrip(os.sep) + os.sep):
+        if real in sources or not real.startswith(root.rstrip(os.sep) + os.sep):
             skipped.append(f)
             continue
         all_manifest.extend(manifest)
@@ -282,6 +283,8 @@ def sanitize_files(files: list, outdir: str) -> dict:
         written.append({"original": str(p), "sanitized": out_path,
                         "neutralized": len(manifest)})
     manifest_path = os.path.join(outdir, "sanitize-manifest.json")
+    if os.path.islink(manifest_path):
+        os.unlink(manifest_path)            # replace the link, do not write through it
     Path(manifest_path).write_text(json.dumps({
         "tool": "hermaguard-sanitize", "version": VERSION,
         "files": written,

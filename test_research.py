@@ -256,11 +256,20 @@ class TestSanitizeCopies(unittest.TestCase):
             try:
                 same = SAN.sanitize_files(["a.py"], ".")
                 linked = SAN.sanitize_files(["sub/b.py"], str(out))
+                # the copy of a.py would land on another input
+                (repo / "sub" / "a.py").write_text("other = 1\n")
+                crossed = SAN.sanitize_files(["a.py", "sub/a.py"], "sub")
+                # a link where the manifest goes must be replaced, not followed
+                (out / "sanitize-manifest.json").unlink()
+                (out / "sanitize-manifest.json").symlink_to(outside / "b.py")
+                SAN.sanitize_files(["a.py"], str(out))
             finally:
                 os.chdir(old)
             self.assertEqual((repo / "a.py").read_text(), planted)
+            self.assertEqual((repo / "sub" / "a.py").read_text(), "other = 1\n")
             self.assertEqual((outside / "b.py").read_text(), "keep = 1\n")
         self.assertEqual((same["skipped"], linked["skipped"]), (["a.py"], ["sub/b.py"]))
+        self.assertIn("a.py", crossed["skipped"])
 
     def test_a_file_that_cannot_be_read_is_listed_not_dropped(self):
         _, _, manifest = self.run_files({"a.py": "A = 1\n"}, extra=["gone.py"])
