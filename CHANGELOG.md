@@ -12,7 +12,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   checkout. Rules now come from the base branch.
 - **Security:** `# nosec`, `# noqa`, `nosemgrep` or `eslint-disable` added by a
   pull request removed findings. A second pass ignores them and counts what was
-  hidden in code the change touched, or in a file where it added such a comment.
+  hidden in code the change touched, or that a comment it added reaches.
+- **JavaScript and TypeScript pull requests always failed.** The ESLint config was
+  in a format ESLint 9 and 10 cannot load, so the scan was `unavailable`. It now
+  loads in 8.57, 9 and 10, and the Action pins the major version. Only four
+  near-certain faults block; the other rules are warnings.
 - **Security:** bandit silently skipped any path containing `CVS`, `.tox` and
   similar, such as `CVSS/score.py`. A file any scanner leaves out now makes the
   scan `partial`.
@@ -37,6 +41,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   versions are no longer admitted: re-run the PoC. New `--control` option.
 - **A traceback is never `REFUTED`.** A thread that crashed while the program
   exited cleanly was called a likely false positive.
+- **`REFUTED` needs the cited line to have run,** with no error leaving its
+  function. A PoC that returned early or swallowed the error was `REFUTED`.
 - **Non-Python targets:** only a launch can be seen, so `VERIFIED` needs
   `--expect-output` and `REFUTED` is never given. They run without the memory cap,
   which stopped node and ASan from starting.
