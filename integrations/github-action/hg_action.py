@@ -38,6 +38,8 @@ SCANNER_SETTINGS = ("*hermaguard-rules.yaml", "*hermaguard.yaml", "*ruff.toml", 
                     "*.bandit", "*.semgrepignore", "*.eslintrc*", "*eslint.config.*",
                     "*.gosec*", "*clippy.toml")
 HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", re.M)
+# Source comments that make a scanner skip something.
+MARKER = re.compile(r"nosec|noqa|nosem|eslint-disable|gosec:|ruff:", re.I)
 
 
 def parse_patterns(raw: str) -> list[str]:
@@ -134,6 +136,18 @@ def added_lines(base: str, head: str, old: str | None, path: str) -> list[int]:
     for start, count in HUNK.findall(raw.decode("utf-8", "replace")):
         lines.extend(range(int(start), int(start) + int(count or 1)))
     return lines
+
+
+def hides_findings(path: str, lines: list) -> bool:
+    """Whether a changed file gained a suppression marker, on whichever line. A
+    link counts too: its content, markers included, lives in another file."""
+    if os.path.islink(path):
+        return True
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace").split("\n")
+    except OSError:
+        return False
+    return any(MARKER.search(text[n - 1]) for n in lines if n <= len(text))
 
 
 def ruff_table(rev: str, path: str):
@@ -250,6 +264,7 @@ def cmd_select(env) -> int:
     pairs = changed_names(base, scanned)
     old_name = {new: old for old, new in pairs}
     manifest["added_lines"] = {p: added_lines(base, scanned, old_name.get(p), p) for p in scan_list}
+    manifest["new_markers"] = [p for p, lines in manifest["added_lines"].items() if hides_findings(p, lines)]
     marker = work / "ruff_settings_changed"
     marker.unlink(missing_ok=True)
     extended, unsure = ruff_extended_files(scanned)
@@ -332,19 +347,27 @@ def repo_path(name) -> str:
     return os.path.relpath(os.path.realpath(str(name)), os.path.realpath(os.getcwd()))
 
 
-def hidden_by_comments(report: dict, strict: dict, added: dict) -> tuple[list, list]:
-    """Findings only the comment-ignoring scan sees, split into those on lines
-    this change added and those that were hidden before it."""
+def hidden_by_comments(report: dict, strict: dict, added: dict, new_markers=()) -> tuple[list, list]:
+    """Findings only the comment-ignoring scan sees, split into those this change
+    is responsible for and those that were hidden before it.
+
+    A marker can sit on any line of a statement, or at the top of a file, while
+    the finding is reported on another line. So the change is responsible when it
+    touched any line of the finding, or added a marker anywhere in the file."""
     def key(f):
         return (f.get("tool"), f.get("rule_id"), repo_path(f.get("file", "")), f.get("line"))
 
+    paths = {repo_path(p): p for p in added}     # a link is reported under its real name or its own
     seen = {key(f) for f in report["findings"]}
     new, old = [], []
     for f in strict["findings"]:
         if key(f) in seen:
             continue
-        lines = set(added.get(repo_path(f.get("file", "")), []))
-        (new if f.get("line") in lines else old).append(f)
+        path = paths.get(repo_path(f.get("file", "")))
+        line = f.get("line") or 0
+        touched = range(f.get("start_line") or line, max(f.get("end_line") or 0, line) + 1)
+        mine = path in new_markers or any(n in touched for n in added.get(path, []))
+        (new if mine else old).append(f)
     return [dict(f, hidden_by_new_comment=True) for f in new], old
 
 
@@ -401,7 +424,7 @@ def render_comment(*, state, reason, manifest, report, findings, hidden_before, 
     ]
     hidden_now = sum(1 for f in findings if f.get("hidden_by_new_comment"))
     if hidden_now:
-        lines.append(f"| Hidden by comments or settings, on lines this change adds (counted) | {hidden_now} |")
+        lines.append(f"| Hidden by comments or settings, in code this change touches (counted) | {hidden_now} |")
     if hidden_before:
         lines.append(f"| Hidden by comments or settings, on other lines (not counted) | {len(hidden_before)} |")
     if stats.get("suppressed_findings"):
@@ -439,7 +462,7 @@ def render_comment(*, state, reason, manifest, report, findings, hidden_before, 
             for f in items[:PER_SEVERITY_CAP]:
                 lines.append(f"- `{safe(repo_path(f.get('file', '?')), 120)}:{safe(f.get('line', '?'), 10)}` - "
                              f"**{safe(f.get('tool', '?'), 30)}** {safe(f.get('message', ''))}"
-                             + (" _(hidden by a comment or setting, on a line this change adds)_"
+                             + (" _(hidden by a comment or setting, in code this change touches)_"
                                 if f.get("hidden_by_new_comment") else ""))
             if len(items) > PER_SEVERITY_CAP:
                 lines.append(f"- ...{len(items) - PER_SEVERITY_CAP} more {sev} finding(s) not shown (cap {PER_SEVERITY_CAP} per severity).")
@@ -497,7 +520,8 @@ def cmd_report(env) -> int:
             note = f"could not check whether suppression comments hide findings: {strict_problem}"
             reason = f"{reason}; {note}" if reason else note
         else:
-            hidden_now, hidden_before = hidden_by_comments(report, strict, manifest.get("added_lines", {}))
+            hidden_now, hidden_before = hidden_by_comments(report, strict, manifest.get("added_lines", {}),
+                                                           manifest.get("new_markers", []))
             findings += hidden_now
     counts = count_by_severity(findings)
     code, decision_text = decide(state, counts, block_on, prescan_enabled)

@@ -45,6 +45,24 @@ print(json.dumps({"results": results}))
 """
 
 
+# bandit stand-in for calls spread over several lines: reports the first line and
+# the range, and is silenced by a marker on any line of the call, as bandit is.
+MULTILINE_BANDIT_STUB = """#!/usr/bin/env python3
+import ast, json, sys
+strict = "--ignore-nosec" in sys.argv
+results = []
+for name in [a for a in sys.argv[1:] if a.endswith(".py")]:
+    text = open(name).read()
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "system":
+            span = list(range(node.lineno, node.end_lineno + 1))
+            if strict or not any("# nosec" in text.splitlines()[n - 1] for n in span):
+                results.append({"test_id": "B605", "issue_severity": "HIGH", "filename": "./" + name,
+                                "line_number": span[0], "line_range": span, "issue_text": "shell injection"})
+print(json.dumps({"results": results}))
+"""
+
+
 # ruff stand-in that, like ruff, obeys a config file in the checkout unless the
 # caller passes --isolated.
 CONFIG_RUFF_STUB = """#!/usr/bin/env python3
@@ -418,7 +436,7 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
         r = self.run_case({"a.py": "import os\nos.system(input())  # nosec\n"},
                           bandit_stub=NOSEC_BANDIT_STUB)
         self.assertEqual(r.exit_code, 1, r.comment)
-        self.assertIn("on a line this change adds", r.comment)
+        self.assertIn("in code this change touches", r.comment)
         self.assertNotIn("No issues found", r.comment)
 
     def test_suppression_comment_already_on_the_base_does_not_block(self):
@@ -443,7 +461,7 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
         r = self.run_case({"a.py": body + "os.system(input())  # nosec\n"}, bandit_stub=NOSEC_BANDIT_STUB,
                           base_moves_on={"a.py": "import re\nimport sys\nimport json\n" + body})
         self.assertEqual(r.exit_code, 1, r.comment)
-        self.assertIn("on a line this change adds", r.comment)
+        self.assertIn("in code this change touches", r.comment)
 
     def test_ruff_settings_edited_by_the_change_hide_nothing(self):
         for name, text in (("ruff.toml", '[lint.per-file-ignores]\n"a.py" = ["ALL"]\n'),
@@ -453,7 +471,7 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
                 r = self.run_case({"a.py": self.VULN, name: text}, ruff_stub=CONFIG_RUFF_STUB)
                 # ruff findings are MEDIUM, below the blocking threshold: they must be shown
                 self.assertIn("shell injection", r.comment)
-                self.assertIn("on a line this change adds", r.comment)
+                self.assertIn("in code this change touches", r.comment)
                 self.assertNotIn("No issues found", r.comment)
                 self.git("reset", "-q", "--hard", start)
 
@@ -471,10 +489,36 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
                 start = self.git("rev-parse", "HEAD").strip()
                 self.commit_to_base(dict(base, **{edited: "line-length = 100\n"}))
                 r = self.run_case({"a.py": self.VULN, edited: ignores}, ruff_stub=EXTEND_RUFF_STUB)
-                self.assertIn("on a line this change adds", r.comment)
+                self.assertIn("in code this change touches", r.comment)
                 self.assertIn("edits scanner settings", r.comment)
                 self.assertIn(edited, r.comment)
                 self.git("reset", "-q", "--hard", start)
+
+    def test_suppression_on_another_line_of_the_statement_still_counts(self):
+        # bandit reports the first line; the marker can sit on any line of the call
+        old = "import os\nos.system(\n    'ls',\n)\n"
+        self.commit_to_base({"a.py": old})
+        r = self.run_case({"a.py": old.replace("'ls'", "'ls ' + input()").replace("\n)", "\n)  # nosec")},
+                          bandit_stub=MULTILINE_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 1, r.comment)
+
+    def test_making_an_already_hidden_statement_worse_counts(self):
+        old = "import os\nos.system(\n    'ls',\n)  # nosec\n"
+        self.commit_to_base({"a.py": old})
+        r = self.run_case({"a.py": old.replace("'ls'", "'ls ' + input()")}, bandit_stub=MULTILINE_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 1, r.comment)
+
+    def test_editing_elsewhere_in_the_file_leaves_old_suppressions_alone(self):
+        old = "import os\nos.system(\n    'ls',\n)  # nosec\n"
+        self.commit_to_base({"a.py": old})
+        r = self.run_case({"a.py": old + "x = 1\n"}, bandit_stub=MULTILINE_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 0, r.comment)
+
+    def test_new_link_to_a_file_with_suppressions_counts(self):
+        self.commit_to_base({"payload.txt": "import os\nos.system(input())  # nosec\n"})
+        (self.repo / "a.py").symlink_to("payload.txt")
+        r = self.run_case({"b.py": "x = 1\n"}, bandit_stub=NOSEC_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 1, r.comment)
 
     def test_comment_does_not_show_where_the_runner_keeps_the_checkout(self):
         r = self.run_case({"a.py": self.VULN}, ruff_stub=CONFIG_RUFF_STUB)   # reports absolute paths
@@ -505,7 +549,7 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
         r = self.run_case({"a.py": "import os\nos.system(input())  # nosec\n", ".gitattributes": "a.py -diff\n"},
                           bandit_stub=NOSEC_BANDIT_STUB)
         self.assertEqual(r.exit_code, 1, r.comment)
-        self.assertIn("on a line this change adds", r.comment)
+        self.assertIn("in code this change touches", r.comment)
 
     def test_tool_failing_only_on_the_second_scan_is_not_clean(self):
         stub = "#!/bin/sh\ncase \"$*\" in *--ignore-noqa*) echo boom >&2; exit 2;; esac\necho '[]'\n"
