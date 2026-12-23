@@ -75,12 +75,14 @@ def _load(folder, case_id, variant):
     except (OSError, ValueError):
         return False, [], {}
     raw = data.get("findings")
-    findings = [f for f in raw if isinstance(f, dict)] if isinstance(raw, list) else []
-    complete = BENCH.run_completion(data, findings)[0]
+    # A malformed entry becomes {}, so numbers still match the file.
+    findings = [f if isinstance(f, dict) else {} for f in raw] if isinstance(raw, list) else []
+    usable = [f for f in findings if f]
+    complete = BENCH.run_completion(data, usable)[0]
     # A review that could not open a file still lists what it tried under
     # checks_completed, so an empty one has to say that it finished.
     status = str(data.get("status") or "").lower()
-    if status != "complete" and (status or not findings):
+    if status != "complete" and (status or not usable):
         complete = False
     return complete, findings, data.get("usage") or {}
 
@@ -116,7 +118,7 @@ def _judge(defects, findings, rulings, positive):
         if row["state"] != positive:
             out[n] = (row["state"], None)
             continue
-        if type(at) is not int or not 0 <= at < len(findings):
+        if type(at) is not int or not 0 <= at < len(findings) or not findings[at]:
             raise ValueError(f"verdict for {row['case']} {row['defect']}: `finding` must be the number of a finding, from 0")
         if at in used:
             raise ValueError(f"verdict for {row['case']} {row['defect']}: finding {at} is already credited")
@@ -159,7 +161,7 @@ def score(cases: list, folders: list, verdicts=()) -> dict:
                     out[variant][state] += 1
                     out["details"].append({"run": run, "folder": str(folder), "case": case["id"], "variant": variant,
                                            "defect": defect["id"], "state": state, "finding": at})
-                extra = len(findings) - sum(at is not None for _, at in judged)
+                extra = sum(map(bool, findings)) - sum(at is not None for _, at in judged)
                 out["unjudged_on_fixed" if variant == "fixed" else "unjudged"] += extra
     if rulings:
         raise ValueError(f"no such run, case, variant or defect: {next(iter(rulings))}")

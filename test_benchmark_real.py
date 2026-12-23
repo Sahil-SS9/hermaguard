@@ -148,6 +148,15 @@ class TestScore(Corpus):
         with self.assertRaises(ValueError):
             self.score([self.verdict("missed"), self.verdict("found", finding=0)], bug=body)
 
+    def test_finding_numbers_match_the_file_when_an_entry_is_malformed(self):
+        body = {"findings": [None, finding("no type hints"), finding("charge negates the amount")]}
+        out = self.score(bug=body)
+        self.assertEqual((out["details"][0]["state"], out["details"][0]["finding"], out["unjudged"]), ("likely", 2, 1))
+        self.assertEqual(self.score([self.verdict("found", finding=1)], bug=body)["details"][0]["finding"], 1)
+        with self.assertRaises(ValueError):
+            self.score([self.verdict("found", finding=0)], bug=body)
+        self.assertEqual(self.counts(self.score(bug={"findings": [None]})), {"not_run": 1})
+
     def test_one_finding_is_not_credited_for_two_defects(self):
         self.case["defects"].append(dict(self.case["defects"][0], id="other"))
         body = {"findings": [finding("charge negates the amount")]}
