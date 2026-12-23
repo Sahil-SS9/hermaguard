@@ -538,7 +538,7 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line, 
                 notes = Path(marker).read_text().split()
             except OSError:
                 notes = []
-            exercised = "executed" if "executed" in notes else "subprocess" if notes else "no"
+            exercised = next((n for n in ("executed", "subprocess") if n in notes), "no")
 
         evidence = {
             "target_exercised": exercised,

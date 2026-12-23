@@ -588,7 +588,9 @@ class TestTargetMustRun(unittest.TestCase):
         self.assertNotEqual(broken, V._WATCH)
         with mock.patch.object(V, "_WATCH", broken):
             ev = self.run_poc("import app\napp.safe()\n", expect_fail=True, line=2)
+            invented = self.run_poc("import app\napp.safe()\nraise TypeError('invented')\n", expect_output="TypeError", line=5)
         self.assertEqual((ev["verdict"], ev["exit_code"]), ("UNVERIFIED", 0), ev)
+        self.assertEqual((invented["verdict"], invented["target_exercised"]), ("UNVERIFIED", "no"), invented)
 
     def test_running_out_of_items_is_an_error_too(self):
         app = ("def first(items):\n    return next(iter(items))\n"
