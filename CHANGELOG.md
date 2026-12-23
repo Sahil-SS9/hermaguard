@@ -12,7 +12,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   checkout. Rules now come from the base branch.
 - **Security:** `# nosec`, `# noqa`, `nosemgrep` or `eslint-disable` added by a
   pull request removed findings. A second pass ignores them and counts what was
-  hidden in code the change touched, or that a comment it added reaches.
+  hidden in code the change touched, or that a comment reaches because of it.
+  Comments that only lower a finding's severity are treated the same way.
 - **JavaScript and TypeScript pull requests always failed.** The ESLint config was
   in a format ESLint 9 and 10 cannot load, so the scan was `unavailable`. It now
   loads in 8.57, 9 and 10, and the Action pins the major version. Only four
@@ -52,8 +53,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   list, and leaves 256 spare.
 - **A later run no longer overwrites earlier findings.** Repeated ids are stored
   as `<run_id>/<id>`; `accept_finding` takes an optional `run_id`.
-- **Suppression rules stay in one file.** A rule needs three dismissed findings
-  for the same warning in the same file, not three clicks. `file_scope` matches
+- **Suppression rules stay in one file.** A rule needs the same warning
+  dismissed in the same file in three runs, not three clicks. `file_scope` matches
   whole path segments. Rules compiled earlier have no scope: compile them again.
 - **The sanitiser no longer overwrites same-named files,** or a source file when
   the output folder is the source folder, and catches
