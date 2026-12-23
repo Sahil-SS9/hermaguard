@@ -6,6 +6,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed - a dismissed warning stayed hidden after its code changed
+
+- Pre-scan findings carry `code_sha`, a fingerprint of the flagged lines, and a
+  suppression rule applies only while they stay the same. Moving or re-indenting
+  the code does not matter. The three dismissals must be about the same code.
+- Existing rules have no fingerprint and apply as before; the new
+  `suppression_rules_without_code` stat counts them. Only the flagged statement is
+  compared, so a change elsewhere that makes it unsafe is not noticed.
+
 ### Added - PoCs cannot reach your files or network
 
 - **Security:** on Linux with bubblewrap, `hermaguard-verify` runs a PoC with no

@@ -15,6 +15,7 @@ Exit code 1 when no scanner completed.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 from pathlib import Path
 
 VERSION = "1.1.0"
@@ -208,6 +210,7 @@ def _normalise_ruff_finding(record: object) -> dict | None:
     is_security = bool(re.match(r"^S\d", rule_id))
     location = record.get("location")
     line = location.get("row", 0) if isinstance(location, dict) else 0
+    end = record.get("end_location")
     return {
         "tool": "ruff",
         "rule_id": rule_id,
@@ -217,6 +220,7 @@ def _normalise_ruff_finding(record: object) -> dict | None:
         "severity": "MEDIUM" if is_security else "LOW",
         "file": record.get("filename", ""),
         "line": line,
+        "end_line": max(end.get("row") or 0, line) if isinstance(end, dict) else line,
         "message": record.get("message", ""),
         "category": "security" if is_security else "quality",
     }
@@ -589,13 +593,13 @@ def _parse_rules_text(text: str) -> list:
             # allow "- rule_id:" item starts and "  key: value" continuations
             if not s.startswith("- ") and not (current and s and ":" in s and not s.startswith("-")):
                 continue
-        m = re.match(r"^-\s*(rule_id|pattern|agent|dismissals|file_scope):\s*(.*)$", s)
+        m = re.match(r"^-\s*(rule_id|pattern|agent|dismissals|file_scope|code_sha):\s*(.*)$", s)
         if m:
             if current:
                 rules.append(current)
             current = {m.group(1): _coerce_scalar(m.group(2))}
             continue
-        m = re.match(r"^(rule_id|pattern|agent|dismissals|file_scope):\s*(.*)$", s)
+        m = re.match(r"^(rule_id|pattern|agent|dismissals|file_scope|code_sha):\s*(.*)$", s)
         if m and current is not None:
             key = m.group(1)
             val = _coerce_scalar(m.group(2))
@@ -634,6 +638,24 @@ def _in_scope(path: str, scope: str) -> bool:
             or f"/{scope}/" in path)              # a directory
 
 
+def add_code_sha(findings: list) -> None:
+    """Fingerprint the lines each finding covers, so a dismissal can be tied to
+    that code. Where it is and how deep it is nested do not count. Any other
+    change of whitespace does, because inside a string it can matter."""
+    texts: dict = {}
+    for f in findings:
+        path = f.get("file", "")
+        if path not in texts:
+            try:
+                texts[path] = Path(path).read_text(encoding="utf-8", errors="replace").split("\n")
+            except OSError:
+                texts[path] = []
+        line = f.get("line") or 0
+        first, last = f.get("start_line") or line, max(f.get("end_line") or 0, line)
+        code = textwrap.dedent("\n".join(texts[path][first - 1:last])) if first > 0 else ""
+        f["code_sha"] = hashlib.sha256(code.encode()).hexdigest()[:16] if code.strip() else ""
+
+
 def apply_suppression_rules(findings: list, rules: list) -> tuple[list, list]:
     """Filter findings against compiled suppression rules.
 
@@ -641,7 +663,8 @@ def apply_suppression_rules(findings: list, rules: list) -> tuple[list, list]:
       - rule.pattern (case-insensitive substring) appears in the finding's
         message, AND
       - rule.file_scope is empty, or names the finding's file or a directory
-        holding it (see _in_scope).
+        holding it (see _in_scope), AND
+      - rule.code_sha is empty, or the flagged code is still what was dismissed.
     Suppressed findings are dropped from the output and listed in stats.
     Returns (kept_findings, suppressed_findings).
     """
@@ -657,7 +680,8 @@ def apply_suppression_rules(findings: list, rules: list) -> tuple[list, list]:
             if not pat:
                 continue
             scope = str(r.get("file_scope", "") or "")
-            if pat in hay and _in_scope(fname, scope):
+            code = str(r.get("code_sha", "") or "")
+            if pat in hay and _in_scope(fname, scope) and code in ("", f.get("code_sha")):
                 dropped = True
                 break
         if dropped:
@@ -796,6 +820,7 @@ def run_prescan(files: list, restrict_tools: list | None = None,
 
     # Apply compiled suppression rules (hermaguard-compile-rules output)
     rules, rules_source = load_suppression_rules(rules_path)
+    add_code_sha(deduped)
     kept, suppressed = apply_suppression_rules(deduped, rules)
 
     by_sev = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
@@ -826,6 +851,8 @@ def run_prescan(files: list, restrict_tools: list | None = None,
             "files_missing": len(missing),
             "suppression_rules_applied": len(rules),
             "suppression_rules_source": rules_source,
+            # These hide a warning even after its code changes.
+            "suppression_rules_without_code": sum(not r.get("code_sha") for r in rules),
             "suppressed_findings": len(suppressed),
             "hermaguard_prescan_version": VERSION,
         },
