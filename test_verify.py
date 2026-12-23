@@ -526,8 +526,10 @@ class TestTargetMustRun(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "needs node")
     def test_node_is_not_killed_by_the_sandbox(self):
         node = os.path.realpath(shutil.which("node"))
+        home = [os.path.dirname(os.path.dirname(node))]
         ev = self.run_poc(f"import subprocess\nprint(subprocess.run([{node!r}, 'a.js'], capture_output=True, text=True))\n",
-                          target_text="console.log('BU' + 'G')\n", name="a.js", expect_output="BUG")
+                          target_text="console.log('BU' + 'G')\n", name="a.js", expect_output="BUG",
+                          allow_read=home)
         self.assertEqual(ev["verdict"], "VERIFIED", ev)
 
     def test_signal_after_a_long_log_is_seen(self):
@@ -758,6 +760,142 @@ class TestFindingsCannotSkipTheGate(unittest.TestCase):
 
     def test_no_findings_is_still_a_valid_report(self):
         self.assertTrue(self.check()["ok"])
+
+
+class TestIsolation(unittest.TestCase):
+    """A PoC imports the code under review, so it must not reach the reviewer's files or network."""
+
+    def run_poc(self, text, **kwargs):
+        with tempfile.TemporaryDirectory() as d:
+            return V.run_poc(_write(d, "poc.py", text), None, **kwargs)
+
+    def needs_isolation(self):
+        if V._isolation("/tmp")[0] is None:
+            if os.environ.get("HERMAGUARD_TEST_ISOLATION"):
+                self.fail("this run must test isolation: " + V._isolation("/tmp")[1])
+            self.skipTest("bubblewrap cannot run here")
+
+    def test_files_outside_the_sandbox_cannot_be_read(self):
+        self.needs_isolation()
+        for folder in (os.path.expanduser("~"), tempfile.gettempdir(), str(ROOT)):
+            with self.subTest(folder=folder), tempfile.NamedTemporaryFile("w", dir=folder) as secret:
+                secret.write("hunter2")
+                secret.flush()
+                ev = self.run_poc(f"print(open({secret.name!r}).read())\n", expect_output="hunter2")
+                self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+                self.assertIn("FileNotFoundError", ev["stderr"])
+
+    def test_nothing_outside_the_sandbox_can_be_written(self):
+        self.needs_isolation()
+        with tempfile.TemporaryDirectory() as d:
+            ev = self.run_poc(f"import os\nos.makedirs({d!r}, exist_ok=True)\nopen({d!r} + '/x', 'w').write('x')\n"
+                              "open('/usr/hg-test', 'w')\n", expect_output="Read-only file system")
+            self.assertEqual((ev["verdict"], os.listdir(d)), ("VERIFIED", []), ev)
+
+    def test_the_network_cannot_be_reached_but_localhost_works_inside(self):
+        self.needs_isolation()
+        import socket
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            port = server.getsockname()[1]
+            ev = self.run_poc(f"import socket\nsocket.create_connection(('127.0.0.1', {port}), 3)\n",
+                              expect_output="ConnectionRefusedError")
+        self.assertEqual(ev["verdict"], "VERIFIED", ev)
+        ev = self.run_poc("import socket\ns = socket.create_server(('127.0.0.1', 0))\n"
+                          "socket.create_connection(s.getsockname(), 3)\nprint('connected')\n", expect_output="connected")
+        self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
+    def test_the_record_says_whether_it_was_isolated(self):
+        with mock.patch.object(V.shutil, "which", return_value=None):
+            ev = self.run_poc("print('ran')\n", expect_output="ran")
+        self.assertEqual((ev["verdict"], ev["sandbox"]["isolated"]), ("VERIFIED", False), ev)
+        self.assertIn("bubblewrap", ev["sandbox"]["isolation"])
+        self.needs_isolation()
+        self.assertTrue(self.run_poc("print('ran')\n")["sandbox"]["isolated"])
+
+    def test_required_isolation_runs_nothing_without_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            mark = os.path.join(d, "ran")
+            with mock.patch.object(V.shutil, "which", return_value=None):
+                ev = self.run_poc(f"open({mark!r}, 'w')\nraise SystemExit(1)\n", expect_fail=True, require_isolation=True)
+            self.assertEqual((ev["verdict"], os.path.exists(mark)), ("UNVERIFIED", False), ev)
+            self.assertIn("not run", ev["reason"])
+
+    def test_a_folder_can_be_opened_for_reading(self):
+        self.needs_isolation()
+        with tempfile.TemporaryDirectory() as d:
+            _write(d, "lib.txt", "shared")
+            text = f"print(open({d!r} + '/lib.txt').read())\nopen({d!r} + '/new', 'w')\n"
+            ev = self.run_poc(text, expect_output="(?s)shared.*Read-only", allow_read=[d])
+            self.assertEqual((ev["verdict"], os.listdir(d)), ("VERIFIED", ["lib.txt"]), ev)
+            self.assertEqual(ev["sandbox"]["allow_read"], [os.path.realpath(d)])
+
+    def test_a_sandbox_that_cannot_start_is_not_a_failing_poc(self):
+        self.needs_isolation()
+        ev = self.run_poc("print('fine')\n", expect_fail=True, allow_read=["/no/such/folder"], require_isolation=True)
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    def test_python_reached_through_links_in_a_venv(self):
+        self.needs_isolation()
+        import venv
+        with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as d:
+            link = os.path.join(d, "launchers", "python3")
+            os.mkdir(os.path.dirname(link))
+            real = Path(os.path.realpath(sys.executable))
+            os.symlink(real.parent.parent, os.path.join(d, "current"))        # a linked folder on the way
+            os.symlink(os.path.join("..", "current", real.parent.name, real.name), link)
+            venv.create(os.path.join(d, "env"), symlinks=True, with_pip=False)
+            python = os.path.join(d, "env", "bin", "python")
+            os.unlink(python)
+            os.symlink(link, python)
+            poc = _write(d, "poc.py", "import sys\nprint('venv' if sys.prefix != sys.base_prefix else 'lost')\n")
+            for launcher in (python, link):
+                with self.subTest(launcher=launcher):
+                    done = subprocess.run([launcher, V.__file__, "--poc", poc, "--expect-output", "venv|lost",
+                                           "--require-isolation"], capture_output=True, text=True)
+                    self.assertIn("verdict: VERIFIED", done.stdout, done.stderr)
+                    self.assertIn("stdout: " + ("venv" if launcher == python else "lost"), done.stdout)
+
+    def test_files_kept_beside_python_are_hidden(self):
+        self.needs_isolation()
+        import venv
+        with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as d:
+            env = os.path.join(d, "env")             # like ~/.local, which holds more than Python
+            venv.create(env, symlinks=True, with_pip=False)
+            os.makedirs(os.path.join(env, "share"))
+            private = _write(os.path.join(env, "share"), "notes.txt", "hunter2")
+            poc = _write(d, "poc.py", f"import ssl, json, multiprocessing\nprint('ready')\nprint(open({private!r}).read())\n")
+            done = subprocess.run([os.path.join(env, "bin", "python"), V.__file__, "--poc", poc, "--require-isolation",
+                                   "--expect-output", "(?s)ready.*FileNotFoundError"], capture_output=True, text=True)
+            self.assertIn("verdict: VERIFIED", done.stdout, done.stderr)
+            self.assertNotIn("hunter2", done.stdout)
+
+    def test_a_folder_opened_through_a_link_keeps_its_name(self):
+        self.needs_isolation()
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "real", "bin"))
+            _write(os.path.join(d, "real", "bin"), "tool.txt", "shared")
+            link = os.path.join(d, "compiler")
+            os.symlink("real", link)
+            for opened in (link, os.path.join(link, "bin")):
+                with self.subTest(opened=opened):
+                    ev = self.run_poc(f"print(open({link!r} + '/bin/tool.txt').read())\n", expect_output="shared",
+                                      allow_read=[opened])
+                    self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
+    def test_processes_left_behind_are_stopped(self):
+        self.needs_isolation()
+        token = f"hg-left-{os.getpid()}"
+        self.run_poc("import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', "
+                     f"{token!r}], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n")
+        alive = [p for p in Path("/proc").glob("[0-9]*/cmdline") if token.encode() in _read(p)]
+        self.assertEqual(alive, [])
+
+
+def _read(path):
+    try:
+        return path.read_bytes()
+    except OSError:
+        return b""
 
 
 if __name__ == "__main__":

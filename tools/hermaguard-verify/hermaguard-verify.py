@@ -39,6 +39,11 @@ Sandbox hardening (stdlib only, per-run):
     other runtimes reserve more than that at start), and a process cap of
     256 above what the account already runs (the kernel counts every task of
     the user, so a fixed small cap would stop any PoC that starts a thread)
+  - isolation, on Linux with bubblewrap: no network, no other processes, and no
+    files but the system's programs, Python and the throwaway dir. Elsewhere the
+    PoC can read whatever you can and use the network; the record says which.
+    --require-isolation refuses to run without it, and --allow-read DIR opens a
+    folder the PoC needs, such as a compiler installed in your home
   - own process group; killed hard on timeout
   - stdout/stderr captured and truncated to 4KB each in the report
 
@@ -63,9 +68,8 @@ Usage:
         labelled "evidence not checked", never certified.
 
         --rerun re-executes the recorded PoC (opt-in: it runs code) and
-        requires the same verdict. The sandbox limits CPU, memory, files and
-        processes but does NOT block network access - use it on a runner you
-        trust. Records carry a content hash, not a signature: this stops
+        requires the same verdict. Add --require-isolation to refuse to run it
+        without bubblewrap. Records carry a content hash, not a signature: this stops
         copied, stale and edited records, not a forger who can rewrite a
         record AND its hash on the same machine.
 
@@ -75,6 +79,7 @@ violations (check-report) or usage error; 2 = PoC could not run at all.
 
 import argparse
 import ast
+import glob
 import hashlib
 import json
 import posixpath
@@ -83,6 +88,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 from pathlib import Path
@@ -210,6 +216,80 @@ def _sandbox_limits(nproc_limit=None, cap_memory=True):
     resource.setrlimit(resource.RLIMIT_FSIZE, (LIMIT_FSIZE_BYTES, LIMIT_FSIZE_BYTES))
     if nproc_limit is not None:
         resource.setrlimit(resource.RLIMIT_NPROC, (nproc_limit, nproc_limit))
+
+
+def _links_on(path):
+    """[(link, target)] for every file or folder link met on the way to path."""
+    found, here, rest = [], "/", path.split("/")
+    while rest and len(found) < 40:              # the kernel's own limit
+        name = rest.pop(0)
+        if name == "..":
+            here = os.path.dirname(here)
+        elif name not in ("", "."):
+            step = os.path.join(here, name)
+            if os.path.islink(step):
+                target = os.readlink(step)
+                found.append((step, target))
+                here, rest = "/" if target.startswith("/") else here, target.split("/") + rest
+            else:
+                here = step
+    return found
+
+
+def _under(path, folders):
+    return any((path + "/").startswith(folder.rstrip("/") + "/") for folder in folders)
+
+
+def _python_files():
+    """What this Python needs to run. Not its whole install folder: for one kept
+    in ~/.local that would open everything else kept there."""
+    paths = sysconfig.get_paths()
+    wanted = [sys.executable, getattr(sys, "_base_executable", None), os.path.join(sys.prefix, "pyvenv.cfg"),
+              *(paths.get(k) for k in ("stdlib", "platstdlib", "purelib", "platlib")),
+              *glob.glob(os.path.join(glob.escape(sys.base_prefix), "lib", "*.so*"))]
+    return [p for p in wanted if p and os.path.exists(p)]
+
+
+def _isolation(tmpdir, allow_read=()):
+    """(command prefix, description). The prefix is None where bubblewrap cannot
+    run. Inside it a PoC sees the system's programs, this Python, its own folder
+    and `allow_read`: no other files, no network and no other processes."""
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        return None, "none: bubblewrap (bwrap) is not installed"
+    box = [bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts",
+           "--die-with-parent", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", "/usr", "/usr"]
+    for top in ("/bin", "/sbin", "/lib", "/lib64"):
+        if os.path.islink(top):
+            box += ["--symlink", os.readlink(top), top]
+        elif os.path.isdir(top):
+            box += ["--ro-bind", top, top]
+    for name in ("ld.so.cache", "ld.so.conf", "ld.so.conf.d", "alternatives", "localtime", "passwd", "group",
+                 "nsswitch.conf", "hosts"):
+        box += ["--ro-bind-try", f"/etc/{name}", f"/etc/{name}"]
+    shown, links = ["/usr", "/bin", "/sbin", "/lib", "/lib64"], {}
+    # Each path is opened where it really is, and the links that lead to it are
+    # recreated, so it can still be reached by the name it was given.
+    for path in sorted({os.path.abspath(p) for p in [*_python_files(), *allow_read]}, key=lambda p: (len(os.path.realpath(p)), p)):
+        links.update(_links_on(path))
+        real = os.path.realpath(path)
+        if not _under(real, shown):
+            box += ["--ro-bind", real, real]
+            shown.append(real)
+    for link, target in links.items():
+        if not _under(link, shown):
+            box += ["--symlink", target, link]
+    # last, so nothing above can cover it
+    box += ["--bind", tmpdir, tmpdir, "--chdir", tmpdir, "--"]
+    try:
+        # With the real arguments: a sandbox that cannot start must not look
+        # like a PoC that failed.
+        trial = subprocess.run([*box, sys.executable, "-S", "-c", ""], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"none: bubblewrap did not start ({e.__class__.__name__})"
+    if trial.returncode:
+        return None, "none: bubblewrap did not start (" + (trial.stderr.strip().splitlines() or ["no message"])[-1][:200] + ")"
+    return box, "bubblewrap: no network, and only system programs, Python and its own folder are visible"
 
 
 # Runs inside the sandbox as `sitecustomize`, so it loads in the PoC's Python and
@@ -458,10 +538,12 @@ def _cited_lines(target_path: str, line) -> tuple:
 
 def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
             expect_output: str | None = None, timeout: int = 30,
-            line: int | None = None, control_path: str | None = None) -> dict:
+            line: int | None = None, control_path: str | None = None, *,
+            allow_read=(), require_isolation: bool = False) -> dict:
     """Run the PoC in the sandbox and return the evidence dict. With a control
     (a fixed or base copy of the target) a VERIFIED signal must not appear on it."""
-    evidence = _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line)
+    how = dict(allow_read=allow_read, require_isolation=require_isolation)
+    evidence = _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line, **how)
     clean = evidence.pop("clean", False)
     if control_path and target_path and evidence["verdict"] == VERIFIED:
         # Lines move between versions, so the control only has to run some
@@ -469,7 +551,7 @@ def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
         any_code = not _cited_lines(target_path, line)[1]
         with tempfile.TemporaryDirectory(prefix="hermaguard-control-") as d:
             copy = shutil.copy(control_path, os.path.join(d, os.path.basename(target_path)))
-            control = _run_once(poc_path, copy, expect_fail, expect_output, timeout, None, any_code)
+            control = _run_once(poc_path, copy, expect_fail, expect_output, timeout, None, any_code, **how)
         clean = control.pop("clean", False)
         evidence["control_verdict"] = REFUTED if clean else control["verdict"]
         if not clean:
@@ -479,10 +561,19 @@ def run_poc(poc_path: str, target_path: str | None, expect_fail: bool = False,
     return evidence
 
 
-def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line, any_code=False) -> dict:
-    tmpdir = tempfile.mkdtemp(prefix="hermaguard-verify-")
+def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line, any_code=False, *,
+              allow_read=(), require_isolation=False) -> dict:
+    tmpdir = os.path.realpath(tempfile.mkdtemp(prefix="hermaguard-verify-"))
     nproc_limit = _nproc_limit()
     try:
+        box, isolation = _isolation(tmpdir, allow_read)
+        shielded = {"isolated": box is not None, "isolation": isolation,
+                    "allow_read": [os.path.realpath(p) for p in allow_read]}
+        if box is None and require_isolation:
+            return {"verdict": UNVERIFIED, "reason": f"PoC not run: isolation was required ({isolation})",
+                    "signal": "the PoC was not run", "target_exercised": "no" if target_path else None,
+                    "exit_code": None, "stdout": "", "stderr": "", "duration_ms": 0, "timed_out": False,
+                    "sandbox": shielded}
         # Stage the PoC and the target into the sandbox cwd. The PoC imports
         # the target by its basename — self-contained, no repo access needed.
         staged_poc = os.path.join(tmpdir, "poc.py")
@@ -509,7 +600,7 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line, 
             # The environment is built here, not inherited, and -s keeps out user
             # site-packages. Pass the sandbox dir explicitly so `import app`
             # resolves to the STAGED copy, never the repo original.
-            cmd = [sys.executable, "-s", "-c",
+            cmd = [*(box or []), sys.executable, "-s", "-c",
                    f"import sys; sys.path.insert(0, {tmpdir!r}); exec(open({staged_poc!r}).read())"]
             kwargs = dict(cwd=tmpdir, env=env, capture_output=True, text=True, errors="replace", timeout=timeout)
             if _POSIX:
@@ -548,6 +639,7 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line, 
             "duration_ms": duration_ms,
             "timed_out": timed_out,
             "sandbox": {
+                **shielded,
                 "env": "PATH only, plus this tool's PYTHONPATH when a target is given",
                 "cwd": "throwaway tmpdir",
                 "rlimits_applied": _HAS_RESOURCE and _POSIX,
@@ -726,7 +818,7 @@ REFUTED_S, CONTRADICTORY, UNVERIFIED_S, INVALID = "refuted", "contradictory", "u
 
 
 def admit_finding(finding: dict, report: dict, *, evidence_dir=None, repo_root=None,
-                  rerun: bool = False) -> tuple:
+                  rerun: bool = False, **how) -> tuple:
     """Decide whether this finding's VERIFIED claim is backed by a verifier record.
 
     Returns (admitted: bool, status: str, detail: str). `status` is "admitted"
@@ -801,14 +893,15 @@ def admit_finding(finding: dict, report: dict, *, evidence_dir=None, repo_root=N
         if tgt is None or not tgt.is_file():
             return False, ABSENT, "rerun requested but the target file is not available under --repo-root"
         again = run_poc(str(poc), str(tgt), bool(expected.get("expect_fail")), expected.get("expect_output"),
-                        line=(record.get("finding") or {}).get("line"))
+                        line=(record.get("finding") or {}).get("line"), **how)
         if again.get("verdict") != VERIFIED:
-            return False, CONTRADICTORY, f"re-running the PoC gave {again.get('verdict')}, not VERIFIED"
+            why = f" ({again['reason']})" if again.get("reason") else ""
+            return False, CONTRADICTORY, f"re-running the PoC gave {again.get('verdict')}, not VERIFIED{why}"
     return True, "admitted", "verifier record matches the finding, revision, target and result"
 
 
 def check_report_policy(report: dict, forced_classes: list | None = None, *, evidence_dir=None,
-                        repo_root=None, rerun: bool = False, require_evidence: bool = False) -> dict:
+                        repo_root=None, rerun: bool = False, require_evidence: bool = False, **how) -> dict:
     """Enforce forced verification for hard classes. Returns the policy result.
 
     v2 reports (report_version 2): a hard-class finding is admitted as VERIFIED
@@ -861,7 +954,7 @@ def check_report_policy(report: dict, forced_classes: list | None = None, *, evi
                 ("label only - not checked against a record" if v.get("verdict") == VERIFIED else "no VERIFIED label")
         else:
             admitted, status, detail = admit_finding(f, report, evidence_dir=evidence_dir,
-                                                     repo_root=repo_root, rerun=rerun)
+                                                     repo_root=repo_root, rerun=rerun, **how)
         effective = VERIFIED if admitted else (REFUTED if status == REFUTED_S else UNVERIFIED)
         findings_out.append({"finding_id": f.get("id", "?"), "admitted": admitted, "status": status,
                              "detail": detail, "effective_verdict": effective})
@@ -904,6 +997,10 @@ def main():
     p.add_argument("--expect-output", help="Regex the PoC output must match (e.g. 'TypeError'). "
                                            "With --expect-fail, both must happen")
     p.add_argument("--control", help="Fixed or base copy of the target; the signal must not appear on it")
+    p.add_argument("--require-isolation", action="store_true",
+                   help="Do not run a PoC unless bubblewrap can hide your files and the network from it")
+    p.add_argument("--allow-read", action="append", default=[], metavar="DIR",
+                   help="Folder an isolated PoC may read (repeatable)")
     p.add_argument("--timeout", type=int, default=30, help="Wall-clock kill limit (s)")
     p.add_argument("--json", dest="json_out", help="Write the evidence JSON to this path")
     p.add_argument("--check-report", help="Report JSON to enforce forced-verification policy on")
@@ -915,12 +1012,16 @@ def main():
                    help="Re-execute recorded PoCs and require the same verdict (runs code; see --help header)")
     p.add_argument("--require-evidence", action="store_true", help="Fail legacy (version-less) reports")
     args = p.parse_args()
+    for folder in args.allow_read:
+        if not os.path.isdir(folder):
+            p.error(f"--allow-read needs an existing folder, got {folder!r}")
+    how = dict(allow_read=args.allow_read, require_isolation=args.require_isolation)
 
     if args.check_report:
         report = json.loads(Path(args.check_report).read_text())
         evidence_dir = args.evidence_dir or str(Path(args.check_report).resolve().parent)
         result = check_report_policy(report, evidence_dir=evidence_dir, repo_root=args.repo_root,
-                                     rerun=args.rerun, require_evidence=args.require_evidence)
+                                     rerun=args.rerun, require_evidence=args.require_evidence, **how)
         print(f"policy {'PASS' if result['ok'] else 'FAIL'}: "
               f"{result['hard_class_findings']} hard-class findings checked, "
               f"{len(result['violations'])} violations")
@@ -938,7 +1039,7 @@ def main():
 
     finding = json.loads(args.finding) if args.finding else {}
     evidence = run_poc(args.poc, args.target, args.expect_fail, args.expect_output, args.timeout,
-                       line=finding.get("line"), control_path=args.control)
+                       line=finding.get("line"), control_path=args.control, **how)
     out = build_record(finding, evidence, poc_path=args.poc, target_path=args.target,
                        revision=args.revision, symbol=args.symbol, expect_fail=args.expect_fail,
                        expect_output=args.expect_output, control_path=args.control)
@@ -949,6 +1050,9 @@ def main():
     v = evidence["verdict"]
     print(f"verdict: {v}")
     print(f"  signal: {evidence.get('signal', '')}")
+    if not evidence["sandbox"]["isolated"]:
+        print(f"  NOT ISOLATED: {evidence['sandbox']['isolation']}. "
+              + (evidence.get("reason") or "The PoC could read your files and use the network."))
     print(f"  exit={evidence['exit_code']}  duration={evidence['duration_ms']}ms  timed_out={evidence['timed_out']}")
     if evidence.get("stdout"):
         print(f"  stdout: {evidence['stdout'][:200]}")

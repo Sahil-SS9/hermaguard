@@ -25,7 +25,14 @@ jobs:
       - name: Install ESLint as the Action does (its tests are skipped without it)
         run: npm install -g eslint@10 @typescript-eslint/parser@8 typescript@5
 
+      - name: Allow bubblewrap, so the isolation tests run
+        run: |
+          sudo apt-get install -y -q bubblewrap >/dev/null
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Run tool test suite
+        env:
+          HERMAGUARD_TEST_ISOLATION: "1"
         run: python3 -m unittest test_tools.py test_coverage.py test_loop.py test_verify.py test_research.py test_mcp.py test_trajectory.py test_action.py test_action_states.py test_prescan_state.py test_evidence.py test_policy.py test_benchmark.py test_benchmark_real.py -v
 
       - name: Byte-compile every tool (syntax gate)
