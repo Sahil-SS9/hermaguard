@@ -6,6 +6,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed - Go files were never scanned
+
+- **Security:** gosec takes packages, but the pre-scan gave it files. It read
+  nothing and the scan was reported as `complete` with no findings. It now runs
+  on the packages of the changed files, inside their module, and keeps findings
+  for those files only. `_test.go` files are read too.
+- A Go file that build tags exclude, or whose package does not load, makes the
+  scan `partial`. Go modules with dependencies need those downloaded first.
+
 ### Fixed - a dismissed warning stayed hidden after its code changed
 
 - Pre-scan findings carry `code_sha`, a fingerprint of the flagged lines, and a
