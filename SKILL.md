@@ -379,14 +379,17 @@ the gate fails: fix it, verify it properly, or leave it honestly unverified. The
 check classifies each failure as absent, stale, mismatched, altered, refuted,
 contradictory or unverified. Add `--repo-root` to also detect a target that has
 changed since the record was made, and `--rerun` to re-execute the recorded PoC
-(it runs code; the sandbox does not block the network, so use a trusted runner).
+(it runs code: add `--require-isolation`, or use a runner you trust).
 Records carry a content hash, not a signature: they stop copied, stale and edited
 records, not someone who can rewrite a record and its hash.
 
 **Writing and running PoCs:**
 - Read a PoC before running it. The sandbox caps CPU (10 s), memory (512 MB),
-  files (1 MB) and processes; it blocks neither the network nor file reads, and
-  the PoC imports the code under review. Isolate changes from outside your repos.
+  files (1 MB) and processes. On Linux with `bwrap` it also hides your files and
+  the network; the record's `sandbox.isolated` says whether it did. The PoC
+  imports the code under review, so for changes from outside your repos pass
+  `--require-isolation`. Use `--allow-read DIR` for a compiler or library kept in
+  your home folder: without it the PoC cannot see one.
 - The PoC is executed as a string, so `__file__` is undefined: import the target
   by name, or open it by its bare file name.
 - A probe that never ran looks like a clean result. Include one case that must
