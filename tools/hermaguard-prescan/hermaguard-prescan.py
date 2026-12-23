@@ -96,9 +96,11 @@ LANGUAGE_TOOLS = {
     ".rs": [
         {
             "name": "clippy",
+            "program": "cargo-clippy",
+            "builds": True,               # so it runs only with --allow-build
             "install_hint": "rustup component add clippy",
             "build_cmd": lambda files, tmpdir: [
-                "cargo", "clippy", "--message-format", "json", "--", "-W", "clippy::all"
+                "cargo-clippy", "clippy", "--message-format", "json", "--all-targets", "--", "-W", "clippy::all"
             ],
             "parse": "_parse_cargo",
         },
@@ -335,26 +337,29 @@ def _parse_gosec(output: str) -> list:
 
 
 def _parse_cargo(output: str) -> list:
+    """Clippy's own lints from cargo's messages. Compiler errors are left to the
+    exit status: they mean the crate was not read, not that it has a finding."""
     findings = []
     for line in output.strip().split("\n"):
         try:
             msg = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if msg.get("reason") != "compiler-message":
+        if not isinstance(msg, dict) or msg.get("reason") != "compiler-message":
             continue
-        m = msg.get("message", {})
-        if m.get("code") is None:
+        m = msg.get("message") or {}
+        rule = (m.get("code") or {}).get("code") or ""
+        spans = m.get("spans") or []
+        if not rule.startswith("clippy::") or not spans:
             continue
-        spans = msg.get("spans", [])
-        if not spans:
-            continue
+        at = next((s for s in spans if s.get("is_primary")), spans[0])
         findings.append({
             "tool": "clippy",
-            "rule_id": m.get("code", {}).get("code", ""),
-            "severity": m.get("level", "warning").upper(),
-            "file": spans[0].get("file_name", ""),
-            "line": spans[0].get("line_start", 0),
+            "rule_id": rule,
+            "severity": "LOW",            # advice: -W keeps it going past its own errors
+            "file": at.get("file_name", ""),
+            "line": at.get("line_start", 0),
+            "end_line": at.get("line_end") or at.get("line_start", 0),
             "message": m.get("message", ""),
             "category": "quality",
         })
@@ -494,14 +499,13 @@ def _unread(tool: str, output: str, stderr: str = "", files: list = ()) -> str |
     return None
 
 
-def _module_root(folder: str) -> str:
-    """The folder holding the go.mod that covers `folder`, or `folder` itself."""
-    here = folder
-    while not os.path.isfile(os.path.join(here, "go.mod")):
-        if os.path.dirname(here) == here:
-            return folder
-        here = os.path.dirname(here)
-    return here
+def _root_with(name: str, folder: str) -> str | None:
+    """The nearest folder at or above `folder` that holds a file called `name`."""
+    while not os.path.isfile(os.path.join(folder, name)):
+        if os.path.dirname(folder) == folder:
+            return None
+        folder = os.path.dirname(folder)
+    return folder
 
 
 class LeftOut(str):
@@ -539,7 +543,8 @@ def _run_gosec(tool_def: dict, files: list, tmpdir: str, strict: bool) -> tuple[
     modules: dict = {}
     for f in files:
         real = os.path.realpath(f)
-        modules.setdefault(_module_root(os.path.dirname(real)), {}).setdefault(real, []).append(f)
+        folder = os.path.dirname(real)
+        modules.setdefault(_root_with("go.mod", folder) or folder, {}).setdefault(real, []).append(f)
     problems, findings, unread, unbuilt = [], [], set(), []
     for root, wanted in modules.items():
         dirs = sorted({"./" + os.path.relpath(os.path.dirname(real), root) for real in wanted})
@@ -566,11 +571,51 @@ def _run_gosec(tool_def: dict, files: list, tmpdir: str, strict: bool) -> tuple[
     return err, findings
 
 
+def _run_clippy(tool_def: dict, files: list) -> tuple[str | None, list]:
+    """clippy reads a whole crate. Run it once per crate and keep what it says
+    about the files asked for."""
+    crates: dict = {}
+    problems, findings, unread = [], [], set()
+    for f in files:
+        real = os.path.realpath(f)
+        root = _root_with("Cargo.toml", os.path.dirname(real))
+        if root:
+            crates.setdefault(root, {}).setdefault(real, []).append(f)
+        else:
+            problems.append(f"clippy found no Cargo.toml for {os.path.basename(f)}")
+            unread.add(f)
+    for root, wanted in crates.items():
+        try:
+            done = subprocess.run([find_tool("cargo-clippy"), *tool_def["build_cmd"]([], "")[1:]], cwd=root,
+                                  capture_output=True, text=True, timeout=600)
+            place = subprocess.run(["cargo", "locate-project", "--workspace", "--message-format", "plain"], cwd=root,
+                                   capture_output=True, text=True, timeout=60).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired) as e:
+            problems.append(f"clippy failed: {e.__class__.__name__}")
+            unread.update(name for names in wanted.values() for name in names)
+            continue
+        found = _parse_cargo(done.stdout)
+        if done.returncode:               # what comes after the first error was not read
+            problems.append("clippy did not get through the crate in " + os.path.relpath(root))
+            unread.update(name for names in wanted.values() for name in names)
+        top = os.path.dirname(place) or root          # paths are relative to the workspace
+        for f in found:
+            for name in wanted.get(os.path.realpath(os.path.join(top, f["file"])), []):
+                findings.append(dict(f, file=name))
+    if not problems:
+        return None, findings
+    err = LeftOut("; ".join(problems))
+    err.files = frozenset(unread)
+    return err, findings
+
+
 def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False,
              isolate: bool = False) -> tuple[str | None, list]:
     """Run a single tool. Returns (None, [findings]) on success or (error_msg, []) on failure."""
     if tool_def["name"] == "gosec" and files:
         return _run_gosec(tool_def, files, tmpdir, strict)
+    if tool_def["name"] == "clippy" and files:
+        return _run_clippy(tool_def, files)
     return _run_command(tool_def, files, tmpdir, strict, isolate)
 
 
@@ -799,7 +844,7 @@ def derive_state(*, requested: int, in_scope: int, examined_in_scope: int,
 
 def run_prescan(files: list, restrict_tools: list | None = None,
                 rules_path: str | None = None, check_exists: bool = True,
-                strict: bool = False, isolate: bool = False) -> dict:
+                strict: bool = False, isolate: bool = False, allow_build: bool = False) -> dict:
     """Main entry point. Run all applicable tools on given files.
 
     Returns the output dict. `stats.state` says how far the result can be
@@ -834,6 +879,7 @@ def run_prescan(files: list, restrict_tools: list | None = None,
     all_findings = []
     tools_run: list = []
     tools_skipped: list = []
+    tools_off: list = []
     failures: dict = {}
 
     def note_run(name):
@@ -849,7 +895,13 @@ def run_prescan(files: list, restrict_tools: list | None = None,
     # Language tools, one run per (tool, extension) so no group is dropped.
     for ext, g in groups.items():
         for tool in g["tools"]:
-            path = find_tool(tool["name"])
+            if tool.get("builds") and not allow_build:
+                off = f"{tool['name']} is off: it builds the code, which can run anything in it (--allow-build)"
+                tools_off.append(off)
+                for f in g["files"]:
+                    failures.setdefault(f, []).append(off)
+                continue
+            path = find_tool(tool.get("program", tool["name"]))
             if not path:
                 note_skipped(tool["name"])
                 for f in g["files"]:
@@ -931,6 +983,7 @@ def run_prescan(files: list, restrict_tools: list | None = None,
             "state": state,
             "tools_run": tools_run,
             "tools_skipped": tools_skipped,
+            "tools_off": tools_off,
             # Legacy flag kept for old readers: true only for a complete scan.
             "scan_complete": state == "complete",
             "total_findings": len(kept),
@@ -989,6 +1042,11 @@ def main():
         help="Run ruff without the checkout's ruff settings."
     )
     parser.add_argument(
+        "--allow-build", action="store_true",
+        help="Also run clippy on Rust files. It builds the crate, and a build script or macro in it can run "
+             "anything as you: use it only on code you trust, or on a machine you can throw away."
+    )
+    parser.add_argument(
         "--version", action="version", version=f"%(prog)s {VERSION}"
     )
     args = parser.parse_args()
@@ -1017,7 +1075,8 @@ def main():
         restrict = [t.strip() for t in args.tools.split(",")] if args.tools else None
         output = run_prescan(files, restrict, rules_path=args.rules,
                              strict=args.ignore_inline_suppressions,
-                             isolate=args.ignore_repo_settings)
+                             isolate=args.ignore_repo_settings,
+                             allow_build=args.allow_build)
 
     # Write output
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
@@ -1030,6 +1089,8 @@ def main():
     print(f"  Tools run: {', '.join(stats['tools_run']) if stats['tools_run'] else 'none'}")
     if stats["tools_skipped"]:
         print(f"  Tools skipped: {', '.join(stats['tools_skipped'])}")
+    for off in stats.get("tools_off", []):
+        print(f"  Tool off: {off}")
     print(f"  State: {stats['state']}")
     print(f"  Scan complete: {'yes' if stats['scan_complete'] else 'no'}")
     sevs = []

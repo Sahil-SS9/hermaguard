@@ -422,5 +422,70 @@ class RealGosec(unittest.TestCase):
         self.assertEqual((state == "complete", bool(found)), (False, True))
 
 
+class RustIsOptIn(unittest.TestCase):
+    """clippy builds the crate, and a build script in it can run anything."""
+
+    mod = load()
+    BAD = "pub fn f(x: i32) -> bool {\n    x\n        == x\n}\n"
+    TOML = '[package]\nname = "t"\nversion = "0.1.0"\nedition = "2021"\n'
+
+    def scan(self, files, ask, tools=("cargo-clippy",), **mode):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in files.items():
+                path = Path(d, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            old = os.getcwd()
+            os.chdir(d)
+            try:
+                find = lambda n: shutil.which(n) if n in tools else None
+                with mock.patch.object(self.mod, "find_tool", side_effect=find):
+                    out = self.mod.run_prescan(ask, **mode)
+            finally:
+                os.chdir(old)
+            ran = Path(d, "ran").exists()
+        return out["stats"]["state"], {(f["file"], f["rule_id"], f["severity"], f["line"], f["end_line"]) for f in out["findings"]}, out, ran
+
+    def test_nothing_is_built_unless_asked(self):
+        script = 'fn main() { std::fs::write("ran", "x").unwrap(); }\n'
+        files = {"Cargo.toml": self.TOML, "build.rs": script, "src/lib.rs": self.BAD}
+        state, found, out, ran = self.scan(files, ["src/lib.rs"])
+        self.assertEqual((state, found, ran), ("unavailable", set(), False))
+        self.assertIn("--allow-build", out["files"][0]["reason"])
+        self.assertIn("clippy", " ".join(out["stats"]["tools_off"]))
+
+    def test_semgrep_alone_can_complete_a_rust_scan(self):
+        with mock.patch.object(self.mod, "find_tool", side_effect=lambda n: "/x" if n == "semgrep" else None), \
+                mock.patch.object(self.mod, "run_tool", return_value=(None, [])):
+            with tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "a.rs")
+                Path(path).write_text(self.BAD)
+                stats = self.mod.run_prescan([path])["stats"]
+        self.assertEqual((stats["state"], stats["tools_run"], len(stats["tools_off"])), ("complete", ["semgrep"], 1))
+
+    @unittest.skipUnless(shutil.which("cargo-clippy"), "needs cargo and clippy")
+    def test_clippy_reads_the_crate_when_allowed(self):
+        files = {"Cargo.toml": self.TOML, "src/lib.rs": "mod other;\n" + self.BAD, "src/other.rs": self.BAD}
+        for top in ("", "rust/"):
+            with self.subTest(top=top):
+                state, found, _, _ = self.scan({top + k: v for k, v in files.items()}, [top + "src/lib.rs"], allow_build=True)
+                self.assertEqual((state, found), ("complete", {(top + "src/lib.rs", "clippy::eq_op", "LOW", 3, 4)}))
+
+    @unittest.skipUnless(shutil.which("cargo-clippy"), "needs cargo and clippy")
+    def test_workspace_members_keep_their_paths(self):
+        files = {"Cargo.toml": '[workspace]\nmembers = ["a"]\nresolver = "2"\n', "a/Cargo.toml": self.TOML, "a/src/lib.rs": self.BAD}
+        state, found, _, _ = self.scan(files, ["a/src/lib.rs"], allow_build=True)
+        self.assertEqual((state, [f[0] for f in found]), ("complete", ["a/src/lib.rs"]))
+
+    @unittest.skipUnless(shutil.which("cargo-clippy"), "needs cargo and clippy")
+    def test_a_crate_that_does_not_build_is_not_clean(self):
+        for text in ("fn f( {\n", "pub fn f() -> i32 { missing() }\n"):
+            with self.subTest(text=text):
+                state, found, out, _ = self.scan({"Cargo.toml": self.TOML, "src/lib.rs": text}, ["src/lib.rs"], allow_build=True)
+                self.assertEqual((state, found), ("unavailable", set()))
+        state, _, _, _ = self.scan({"a.rs": self.BAD}, ["a.rs"], allow_build=True)
+        self.assertEqual(state, "unavailable")
+
+
 if __name__ == "__main__":
     unittest.main()
