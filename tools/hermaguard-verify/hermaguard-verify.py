@@ -79,6 +79,7 @@ violations (check-report) or usage error; 2 = PoC could not run at all.
 
 import argparse
 import ast
+import glob
 import hashlib
 import json
 import posixpath
@@ -87,6 +88,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 from pathlib import Path
@@ -234,6 +236,20 @@ def _links_on(path):
     return found
 
 
+def _under(path, folders):
+    return any((path + "/").startswith(folder.rstrip("/") + "/") for folder in folders)
+
+
+def _python_files():
+    """What this Python needs to run. Not its whole install folder: for one kept
+    in ~/.local that would open everything else kept there."""
+    paths = sysconfig.get_paths()
+    wanted = [sys.executable, getattr(sys, "_base_executable", None), os.path.join(sys.prefix, "pyvenv.cfg"),
+              *(paths.get(k) for k in ("stdlib", "platstdlib", "purelib", "platlib")),
+              *glob.glob(os.path.join(glob.escape(sys.base_prefix), "lib", "*.so*"))]
+    return [p for p in wanted if p and os.path.exists(p)]
+
+
 def _isolation(tmpdir, allow_read=()):
     """(command prefix, description). The prefix is None where bubblewrap cannot
     run. Inside it a PoC sees the system's programs, this Python, its own folder
@@ -251,17 +267,17 @@ def _isolation(tmpdir, allow_read=()):
     for name in ("ld.so.cache", "ld.so.conf", "ld.so.conf.d", "alternatives", "localtime", "passwd", "group",
                  "nsswitch.conf", "hosts"):
         box += ["--ro-bind-try", f"/etc/{name}", f"/etc/{name}"]
-    real = os.path.realpath
-    python = {os.path.abspath(sys.prefix), os.path.abspath(sys.base_prefix), real(sys.prefix), real(sys.base_prefix),
-              os.path.dirname(os.path.dirname(real(sys.executable)))}
-    for path in sorted(python | {real(p) for p in allow_read}):
-        if path != "/usr" and not path.startswith("/usr/"):
-            box += ["--ro-bind", path, path]
-    # The way to Python can pass through links kept elsewhere: a venv made by
-    # ~/.local/bin/python3 points there. Recreate those links, nothing else.
-    shown = ["/usr", "/bin", "/sbin", "/lib", "/lib64", *python]
-    for link, target in _links_on(os.path.abspath(sys.executable)):
-        if not any((link + "/").startswith(root.rstrip("/") + "/") for root in shown):
+    shown, links = ["/usr", "/bin", "/sbin", "/lib", "/lib64"], {}
+    # Each path is opened where it really is, and the links that lead to it are
+    # recreated, so it can still be reached by the name it was given.
+    for path in sorted({os.path.abspath(p) for p in [*_python_files(), *allow_read]}, key=lambda p: (len(os.path.realpath(p)), p)):
+        links.update(_links_on(path))
+        real = os.path.realpath(path)
+        if not _under(real, shown):
+            box += ["--ro-bind", real, real]
+            shown.append(real)
+    for link, target in links.items():
+        if not _under(link, shown):
             box += ["--symlink", target, link]
     # last, so nothing above can cover it
     box += ["--bind", tmpdir, tmpdir, "--chdir", tmpdir, "--"]

@@ -855,6 +855,33 @@ class TestIsolation(unittest.TestCase):
                     self.assertIn("verdict: VERIFIED", done.stdout, done.stderr)
                     self.assertIn("stdout: " + ("venv" if launcher == python else "lost"), done.stdout)
 
+    def test_files_kept_beside_python_are_hidden(self):
+        self.needs_isolation()
+        import venv
+        with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as d:
+            env = os.path.join(d, "env")             # like ~/.local, which holds more than Python
+            venv.create(env, symlinks=True, with_pip=False)
+            os.makedirs(os.path.join(env, "share"))
+            private = _write(os.path.join(env, "share"), "notes.txt", "hunter2")
+            poc = _write(d, "poc.py", f"import ssl, json, multiprocessing\nprint('ready')\nprint(open({private!r}).read())\n")
+            done = subprocess.run([os.path.join(env, "bin", "python"), V.__file__, "--poc", poc, "--require-isolation",
+                                   "--expect-output", "(?s)ready.*FileNotFoundError"], capture_output=True, text=True)
+            self.assertIn("verdict: VERIFIED", done.stdout, done.stderr)
+            self.assertNotIn("hunter2", done.stdout)
+
+    def test_a_folder_opened_through_a_link_keeps_its_name(self):
+        self.needs_isolation()
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "real", "bin"))
+            _write(os.path.join(d, "real", "bin"), "tool.txt", "shared")
+            link = os.path.join(d, "compiler")
+            os.symlink("real", link)
+            for opened in (link, os.path.join(link, "bin")):
+                with self.subTest(opened=opened):
+                    ev = self.run_poc(f"print(open({link!r} + '/bin/tool.txt').read())\n", expect_output="shared",
+                                      allow_read=[opened])
+                    self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
     def test_processes_left_behind_are_stopped(self):
         self.needs_isolation()
         token = f"hg-left-{os.getpid()}"
