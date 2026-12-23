@@ -78,7 +78,7 @@ def score(cases: list, folders: list) -> dict:
     out = {"bug": dict.fromkeys(("found", "check", "missed", "not_run"), 0),
            "injected": dict.fromkeys(("found", "check", "missed", "not_run"), 0),
            "fixed": dict.fromkeys(("quiet", "re_reported", "not_run"), 0),
-           "unjudged": 0, "usage": {}, "details": []}
+           "unjudged": 0, "unjudged_on_fixed": 0, "usage": {}, "details": []}
     for folder in folders:
         for case in cases:
             for variant in ("bug", "injected", "fixed"):
@@ -106,8 +106,7 @@ def score(cases: list, folders: list) -> dict:
                     out[variant][state] += 1
                     out["details"].append({"run": str(folder), "case": case["id"], "variant": variant,
                                            "defect": defect["id"], "state": state})
-                if variant != "fixed":
-                    out["unjudged"] += len(findings) - len(used)
+                out["unjudged_on_fixed" if variant == "fixed" else "unjudged"] += len(findings) - len(used)
     return out
 
 
@@ -129,7 +128,7 @@ def main():
         print(f"== {name} ({len(arms[name])} run(s))")
         for variant in ("bug", "injected", "fixed"):
             print(f"  {variant:9}" + "  ".join(f"{k}={v}" for k, v in result[variant].items()))
-        print(f"  unjudged={result['unjudged']}  usage={result['usage'] or 'not recorded'}")
+        print(f"  unjudged={result['unjudged']}  unjudged_on_fixed={result['unjudged_on_fixed']}  usage={result['usage'] or 'not recorded'}")
         for row in result["details"]:
             if row["state"] == "check":
                 print(f"  CHECK BY HAND: {row['case']}--{row['variant']} {row['defect']} in {row['run']}")

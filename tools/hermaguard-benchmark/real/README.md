@@ -42,6 +42,8 @@ control is a candidate for removal.
 - `re_reported` (on `fixed`): a defect came back after it was fixed.
 - `unjudged`: findings outside the list. A real change has no complete answer
   list, so these are **not** false alarms until someone reads them.
+- `unjudged_on_fixed`: the same, on `fixed` cases. `quiet` only means the listed
+  defect was not reported again, so read this next to it.
 
 ## Limits
 

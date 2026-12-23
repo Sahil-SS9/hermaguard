@@ -130,6 +130,10 @@ class TestScore(Corpus):
         quiet = self.score(fixed={"findings": [], "checks_completed": ["read pay.py"]})
         self.assertEqual(quiet["fixed"]["quiet"], 1)
 
+    def test_extra_findings_on_a_fixed_case_are_shown(self):
+        out = self.score(fixed={"findings": [finding("no type hints here", file="other.py")]})
+        self.assertEqual((out["fixed"]["quiet"], out["unjudged_on_fixed"], out["unjudged"]), (1, 1, 0))
+
     def test_several_runs_of_one_arm_add_up(self):
         first, second = Path(self.tmp.name) / "r1", Path(self.tmp.name) / "r2"
         for folder, text in ((first, "charge negates the amount"), (second, "no type hints here")):
