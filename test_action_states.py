@@ -591,6 +591,11 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
                   f"/* eslint-disable no-dupe-keys */\n/* eslint-enable no-undef, no-dupe-keys */\n{dup}\n", [1], [], [], 3, 0),
                  ("enable of one rule does not end a disable of all",
                   f"{off}\n/* eslint-enable no-undef */\n{dup}\n", [1], [], [], 3, 1),
+                 ("each named rule ends on its own",
+                  f"/* eslint-disable no-dupe-keys, no-undef */\n/* eslint-enable no-dupe-keys */\n{dup}\n", [1], [], [], 3, 0),
+                 ("enable over two lines may name another rule",
+                  f"/* eslint-disable no-dupe-keys */\n/* eslint-enable\n no-undef */\n{dup}\n", [1], [], [], 4, 1),
+                 ("a longer rule name is another rule", f"/* eslint-disable no-dupe-keys-x */\n{dup}\n", [1], [], [], 2, 0),
                  ("setting for the whole file", f"{dup}\n/* eslint no-dupe-keys: 0 */\n", [2], [], [], 1, 1),
                  ("declared globals", f"{dup}\n/* global foo */\n", [2], [], [], 1, 1),
                  ("setting for another rule", f"{dup}\n/* eslint no-undef: 0 */\n", [2], [], [], 1, 0))

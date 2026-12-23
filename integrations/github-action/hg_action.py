@@ -167,6 +167,10 @@ def changed_lines(base: str, head: str, old: str | None, path: str) -> tuple[lis
     return added, gaps, removed
 
 
+def rule_names(text: str) -> set:
+    return set(re.split(r"[\s,:\"'{}\[\]]+", text)) - {""}
+
+
 def new_markers(path: str, lines: list, gaps: list = (), removed: list = ()) -> dict:
     """Where this change let suppression comments reach beyond their own
     statement: {"reach": [[tool, first line, last line, rules]], "gaps": lines
@@ -193,24 +197,30 @@ def new_markers(path: str, lines: list, gaps: list = (), removed: list = ()) -> 
             return ""                     # goes on over more lines: take it as every rule
         return re.split(r"\*/|--", named)[0].strip()
 
-    def until_ended(tool, first, named):
-        # Only an enable for everything, or for all the named rules, surely ends
-        # it. Followed for ESLint only: ruff and gosec are taken to the file's end.
-        def names(rule_list):
-            return set(re.split(r"[\s,]+", rule_list)) - {""}
-        for n in range(first, len(text) + 1) if tool == "eslint" else ():
-            match = ENDING[tool].search(text[n - 1])
-            if match and (not rules(match) or (names(named) and names(named) <= names(rules(match)))):
-                return n
-        return sys.maxsize
+    def below(tool, first, rule_list):
+        """One reach per named rule, each to the comment that surely enables it
+        again. Followed for ESLint only: ruff and gosec go to the file's end."""
+        for rule in sorted(rule_names(rule_list)) or [""]:
+            last = sys.maxsize
+            for n in range(first, len(text) + 1) if tool == "eslint" else ():
+                match = ENDING[tool].search(text[n - 1])
+                if match and "*/" in match["rules"]:
+                    enabled = rule_names(rules(match))
+                    if not enabled or rule in enabled:
+                        last = n
+                        break
+            reach.append([tool, first, last, rule])
 
-    reach = []
+    reach: list = []
     for n in lines:
         for tool, marker, extent in REACHING:
             match = marker.search(text[n - 1]) if n <= len(text) else None
-            if match:
-                first = {"file": 0, "below": n, "next": n + 1}[extent]
-                last = {"file": sys.maxsize, "next": n + 1}.get(extent) or until_ended(tool, n + 1, rules(match))
+            if not match:
+                continue
+            if extent == "below":
+                below(tool, n, rules(match))
+            else:
+                first, last = (n + 1, n + 1) if extent == "next" else (0, sys.maxsize)
                 reach.append([tool, first, last, rules(match)])
     for n in gaps:                        # what follows the comment is now something else
         for tool, marker, extent in REACHING:
@@ -221,7 +231,7 @@ def new_markers(path: str, lines: list, gaps: list = (), removed: list = ()) -> 
         for tool, ending in ENDING.items():
             match = ending.search(gone)
             if match:
-                reach.append([tool, follows, until_ended(tool, follows, rules(match)), rules(match)])
+                below(tool, follows, rules(match))
     return {"reach": reach, "gaps": list(gaps)} if reach or gaps else {}
 
 
@@ -454,7 +464,7 @@ def hidden_by_comments(report: dict, strict: dict, added: dict, markers: dict | 
         marks = (markers or {}).get(path) or {}
         mine = (any(n in touched for n in added.get(path, []))
                 or any(n in touched[:-1] for n in marks.get("gaps", []))
-                or any(t in ("*", tool) and lo <= first <= hi and (not rules or str(f.get("rule_id")) in rules)
+                or any(t in ("*", tool) and lo <= first <= hi and (not rules or str(f.get("rule_id")) in rule_names(rules))
                        for t, lo, hi, rules in marks.get("reach", [])))
         (new if mine else old).append(f)
     return [dict(f, hidden_by_new_comment=True) for f in new], old
