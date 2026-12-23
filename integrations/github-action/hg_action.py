@@ -193,9 +193,16 @@ def new_markers(path: str, lines: list, gaps: list = (), removed: list = ()) -> 
             return ""                     # goes on over more lines: take it as every rule
         return re.split(r"\*/|--", named)[0].strip()
 
-    def until_ended(tool, first):
-        ending = ENDING.get(tool)
-        return next((n for n in range(first, len(text) + 1) if ending and ending.search(text[n - 1])), sys.maxsize)
+    def until_ended(tool, first, named):
+        # Only an enable for everything, or for all the named rules, surely ends
+        # it. Followed for ESLint only: ruff and gosec are taken to the file's end.
+        def names(rule_list):
+            return set(re.split(r"[\s,]+", rule_list)) - {""}
+        for n in range(first, len(text) + 1) if tool == "eslint" else ():
+            match = ENDING[tool].search(text[n - 1])
+            if match and (not rules(match) or (names(named) and names(named) <= names(rules(match)))):
+                return n
+        return sys.maxsize
 
     reach = []
     for n in lines:
@@ -203,7 +210,7 @@ def new_markers(path: str, lines: list, gaps: list = (), removed: list = ()) -> 
             match = marker.search(text[n - 1]) if n <= len(text) else None
             if match:
                 first = {"file": 0, "below": n, "next": n + 1}[extent]
-                last = {"file": sys.maxsize, "next": n + 1}.get(extent) or until_ended(tool, n + 1)
+                last = {"file": sys.maxsize, "next": n + 1}.get(extent) or until_ended(tool, n + 1, rules(match))
                 reach.append([tool, first, last, rules(match)])
     for n in gaps:                        # what follows the comment is now something else
         for tool, marker, extent in REACHING:
@@ -214,7 +221,7 @@ def new_markers(path: str, lines: list, gaps: list = (), removed: list = ()) -> 
         for tool, ending in ENDING.items():
             match = ending.search(gone)
             if match:
-                reach.append([tool, follows, until_ended(tool, follows), rules(match)])
+                reach.append([tool, follows, until_ended(tool, follows, rules(match)), rules(match)])
     return {"reach": reach, "gaps": list(gaps)} if reach or gaps else {}
 
 

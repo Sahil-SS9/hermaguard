@@ -585,6 +585,12 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
                  ("new disable of another rule", f"/* eslint-disable no-console -- noisy */\n{dup}\n", [1], [], [], 2, 0),
                  ("new disable of this rule", f"/* eslint-disable no-console, no-dupe-keys */\n{dup}\n", [1], [], [], 2, 1),
                  ("new disable over two lines", f"/* eslint-disable no-console,\n no-dupe-keys */\n{dup}\n", [1], [], [], 3, 1),
+                 ("enable of another rule does not end it",
+                  f"/* eslint-disable no-dupe-keys */\n/* eslint-enable no-undef */\n{dup}\n", [1], [], [], 3, 1),
+                 ("enable of this rule ends it",
+                  f"/* eslint-disable no-dupe-keys */\n/* eslint-enable no-undef, no-dupe-keys */\n{dup}\n", [1], [], [], 3, 0),
+                 ("enable of one rule does not end a disable of all",
+                  f"{off}\n/* eslint-enable no-undef */\n{dup}\n", [1], [], [], 3, 1),
                  ("setting for the whole file", f"{dup}\n/* eslint no-dupe-keys: 0 */\n", [2], [], [], 1, 1),
                  ("declared globals", f"{dup}\n/* global foo */\n", [2], [], [], 1, 1),
                  ("setting for another rule", f"{dup}\n/* eslint no-undef: 0 */\n", [2], [], [], 1, 0))
