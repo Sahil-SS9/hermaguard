@@ -253,12 +253,17 @@ def _copy_path(outdir: str, path: str) -> str:
 
 
 def sanitize_files(files: list, outdir: str) -> dict:
-    """Sanitize each file; write sanitized copies + manifest JSON."""
+    """Sanitize each file; write sanitized copies + manifest JSON. Raises
+    ValueError when the manifest would replace one of the files."""
+    sources = {os.path.realpath(f) for f in files}
+    manifest_path = os.path.join(outdir, "sanitize-manifest.json")
+    if os.path.join(os.path.realpath(outdir), "sanitize-manifest.json") in sources:
+        raise ValueError(f"{manifest_path} is one of the files to copy: choose another output folder")
     os.makedirs(outdir, exist_ok=True)
     all_manifest = []
     written = []
     skipped = []
-    sources = {os.path.realpath(f) for f in files}
+    owner = {}                              # which file each copy came from
     for f in files:
         p = Path(f)
         try:
@@ -274,7 +279,8 @@ def sanitize_files(files: list, outdir: str) -> dict:
         # link that leads out of the output folder
         out_path = _copy_path(outdir, f)
         root, real = os.path.realpath(outdir), os.path.realpath(out_path)
-        if real in sources or not real.startswith(root.rstrip(os.sep) + os.sep):
+        if (real in sources or not real.startswith(root.rstrip(os.sep) + os.sep)
+                or owner.setdefault(real, os.path.realpath(f)) != os.path.realpath(f)):
             skipped.append(f)
             continue
         all_manifest.extend(manifest)
@@ -282,7 +288,6 @@ def sanitize_files(files: list, outdir: str) -> dict:
         Path(out_path).write_text(sanitized)
         written.append({"original": str(p), "sanitized": out_path,
                         "neutralized": len(manifest)})
-    manifest_path = os.path.join(outdir, "sanitize-manifest.json")
     if os.path.islink(manifest_path):
         os.unlink(manifest_path)            # replace the link, do not write through it
     Path(manifest_path).write_text(json.dumps({
@@ -305,7 +310,10 @@ def main():
     if not args.files:
         p.error("--files required")
     files = [f.strip() for f in args.files.split(",") if f.strip()]
-    out = sanitize_files(files, args.outdir)
+    try:
+        out = sanitize_files(files, args.outdir)
+    except ValueError as e:
+        p.error(str(e))
     print(f"sanitize: {out['stats']['files']} files, {out['stats']['neutralized']} "
           f"instruction-shaped/decoy items neutralized → {args.outdir}/sanitize-manifest.json")
     if out["skipped"]:

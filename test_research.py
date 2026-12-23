@@ -271,6 +271,26 @@ class TestSanitizeCopies(unittest.TestCase):
         self.assertEqual((same["skipped"], linked["skipped"]), (["a.py"], ["sub/b.py"]))
         self.assertIn("a.py", crossed["skipped"])
 
+    def test_a_file_named_like_the_manifest(self):
+        name = "sanitize-manifest.json"
+        with tempfile.TemporaryDirectory() as d:
+            old = os.getcwd()
+            os.chdir(d)
+            try:
+                Path(name).write_text("mine\n")
+                with self.assertRaises(ValueError):
+                    SAN.sanitize_files([name], ".")
+                self.assertEqual(Path(name).read_text(), "mine\n")
+                Path("_files").mkdir()
+                Path("_files", name).write_text("other\n")
+                out = SAN.sanitize_files([name, os.path.join("_files", name), name], "out")
+            finally:
+                os.chdir(old)
+        copies = [f["sanitized"] for f in out["files"]]
+        self.assertEqual(len(set(copies)), 2 - len(set(out["skipped"])))
+        self.assertEqual({f["original"] for f in out["files"]} | set(out["skipped"]), {name, os.path.join("_files", name)})
+        self.assertNotIn(name, out["skipped"])
+
     def test_a_file_that_cannot_be_read_is_listed_not_dropped(self):
         _, _, manifest = self.run_files({"a.py": "A = 1\n"}, extra=["gone.py"])
         self.assertEqual(manifest["skipped"], ["gone.py"])
