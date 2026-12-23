@@ -546,12 +546,12 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
                     Path(path).write_text("\n" * (at - 1) + comment + "\n" + "\n" * 10)
                     marks = {"a": act.new_markers(path, [at])}
                     def new(t, line=finding):
-                        f = {"tool": t, "rule_id": "r", "file": "a", "line": line}
+                        f = {"tool": t, "rule_id": "no-undef", "file": "a", "line": line}
                         return len(act.hidden_by_comments({"findings": []}, {"findings": [f]}, {"a": [at]}, marks)[0])
                     self.assertEqual((new(tool), new("bandit")), (1, 0))
             for text in ("a\rb # nosec\n", "a\u2028b\n"):
                 Path(path).write_bytes(text.encode())
-                self.assertEqual(act.new_markers(path, [1])["file"], ["*"])
+                self.assertEqual(act.new_markers(path, [1])["reach"][0][0], "*")
             Path(path).write_bytes(b"a = 1\r\nb = 2\r\n")
             self.assertEqual(act.new_markers(path, [1, 2]), {})
 
@@ -559,7 +559,7 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
         act = load_action()
         f = {"tool": "eslint", "rule_id": "no-dupe-keys", "file": "a.js", "line": 9, "severity": "HIGH"}
         low = dict(f, severity="MEDIUM")
-        marks = {"a.js": {"file": ["eslint"], "above": {}}}
+        marks = {"a.js": {"reach": [["eslint", 0, 99, "no-dupe-keys: warn"]], "gaps": []}}
         new, old = act.hidden_by_comments({"findings": [low]}, {"findings": [f]}, {"a.js": [1]}, marks)
         self.assertEqual(([x["severity"] for x in new], old), (["HIGH"], []))
         new, old = act.hidden_by_comments({"findings": [low]}, {"findings": [f]}, {"a.js": [1]}, {})
@@ -572,6 +572,31 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
                 "'line_number': 1, 'line_range': [1], 'issue_text': 'lowered finding'}]}))\n")
         r = self.run_case({"a.py": "x = 1\n"}, bandit_stub=stub)
         self.assertEqual((r.exit_code, r.comment.count("lowered finding")), (1, 1), r.comment)
+
+    def test_only_findings_a_comment_newly_reaches_count(self):
+        act = load_action()
+        off, on, dup = "/* eslint-disable */", "/* eslint-enable */", "x = { a: 1, a: 2 };"
+        cases = (("deleted enable: above it", f"{off}\n{dup}\n{dup}\n", [], [2], [[3, on]], 2, 0),
+                 ("deleted enable: below it", f"{off}\n{dup}\n{dup}\n", [], [2], [[3, on]], 3, 1),
+                 ("deleted enable: past the next one", f"{off}\n{dup}\n{on}\n{off}\n{dup}\n", [], [1], [[2, on]], 5, 0),
+                 ("deleted enable of another rule", f"{off}\n{dup}\n", [], [1], [[2, "/* eslint-enable no-undef */"]], 2, 0),
+                 ("new disable: above it", f"{dup}\n{off}\n{dup}\n", [2], [], [], 1, 0),
+                 ("new disable: below it", f"{dup}\n{off}\n{dup}\n", [2], [], [], 3, 1),
+                 ("new disable of another rule", f"/* eslint-disable no-console -- noisy */\n{dup}\n", [1], [], [], 2, 0),
+                 ("new disable of this rule", f"/* eslint-disable no-console, no-dupe-keys */\n{dup}\n", [1], [], [], 2, 1),
+                 ("new disable over two lines", f"/* eslint-disable no-console,\n no-dupe-keys */\n{dup}\n", [1], [], [], 3, 1),
+                 ("setting for the whole file", f"{dup}\n/* eslint no-dupe-keys: 0 */\n", [2], [], [], 1, 1),
+                 ("declared globals", f"{dup}\n/* global foo */\n", [2], [], [], 1, 1),
+                 ("setting for another rule", f"{dup}\n/* eslint no-undef: 0 */\n", [2], [], [], 1, 0))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "f.js")
+            for label, text, added, gaps, removed, line, count in cases:
+                with self.subTest(label):
+                    Path(path).write_text(text)
+                    f = {"tool": "eslint", "rule_id": "no-dupe-keys", "file": "f.js", "line": line}
+                    marks = {"f.js": act.new_markers(path, added, gaps, removed)}
+                    new, _ = act.hidden_by_comments({"findings": []}, {"findings": [f]}, {"f.js": added}, marks)
+                    self.assertEqual(len(new), count)
 
     def test_deleting_the_end_of_a_suppression_counts(self):
         body = "import os\n# ruff: enable[S605]\nos.system(input())\n"

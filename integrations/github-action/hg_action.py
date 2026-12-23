@@ -38,19 +38,24 @@ SCANNER_SETTINGS = ("*hermaguard-rules.yaml", "*hermaguard.yaml", "*ruff.toml", 
                     "*.bandit", "*.semgrepignore", "*.eslintrc*", "*eslint.config.*",
                     "*.gosec*", "*clippy.toml")
 HUNK = re.compile(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@")
-# Comments that hide findings away from their own line. One on a line of the
-# finding itself needs no pattern: that line was changed.
-FILE_MARKERS = {
-    "ruff": re.compile(r"#\s*(ruff|flake8)\s*:\s*(noqa|disable|ignore)\b", re.I),
-    "eslint": re.compile(r"eslint-disable(?!-(next-)?line)\b|(/\*|^)\s*(eslint|globals?|exported)\s"
-                         r"|/\*(?!.*\*/).*eslint-disable-next-line"),
-    "gosec": re.compile(r"#\s*nosec\b|\bgosec:disable\b"),      # covers the whole block that follows
-}
-ABOVE_MARKERS = {"semgrep": re.compile(r"\bnosem(grep)?\b", re.I),
-                 "eslint": re.compile(r"eslint-disable-next-line\b")}
-# Deleting one of these lets an earlier comment reach further down.
-END_MARKERS = {"ruff": re.compile(r"#\s*ruff\s*:\s*enable\b", re.I), "eslint": re.compile(r"eslint-enable\b"),
-               "gosec": re.compile(r"\bgosec:enable\b")}
+# Comments that hide findings away from their own line: (tool, pattern, how far
+# they reach). One on a line of the finding itself needs no pattern: that line
+# was changed. For ESLint, `rules` is what follows and may name single rules.
+RULES = r"(?P<rules>.*)"
+REACHING = [
+    ("ruff", re.compile(r"#\s*(ruff|flake8)\s*:\s*noqa\b", re.I), "file"),
+    ("ruff", re.compile(r"#\s*ruff\s*:\s*(disable|ignore)\b", re.I), "below"),
+    ("eslint", re.compile(r"eslint-disable(?!-(next-)?line)\b" + RULES), "below"),
+    ("eslint", re.compile(r"/\*(?!.*\*/).*eslint-disable-next-line"), "below"),     # ends on a later line
+    ("eslint", re.compile(r"(/\*|^)\s*eslint\s" + RULES), "file"),
+    ("eslint", re.compile(r"(/\*|^)\s*(globals?|exported)\s"), "file"),
+    ("eslint", re.compile(r"eslint-disable-next-line\b" + RULES), "next"),
+    ("semgrep", re.compile(r"\bnosem(grep)?\b", re.I), "next"),
+    ("gosec", re.compile(r"#\s*nosec\b|\bgosec:disable\b"), "below"),      # the whole block that follows
+]
+# These end one. Deleting it lets the earlier comment reach further down.
+ENDING = {"ruff": re.compile(r"#\s*ruff\s*:\s*enable\b", re.I), "eslint": re.compile(r"eslint-enable\b" + RULES),
+          "gosec": re.compile(r"\bgosec:enable\b")}
 ODD_LINE_BREAK = re.compile("\r(?!\n)|[\u2028\u2029]")
 
 
@@ -138,53 +143,79 @@ def changed_names(base: str, head: str) -> list[tuple[str | None, str]]:
 
 def changed_lines(base: str, head: str, old: str | None, path: str) -> tuple[list, list, list]:
     """What this change did to `path`: the line numbers at head it added or
-    edited, the line numbers it only deleted something after, and the text of
-    every line it removed."""
+    edited, the line numbers it only deleted something after, and every line it
+    removed as [first line at head that now follows, text]."""
     paths = [p for p in (old, path) if p]
     # --text: a .gitattributes entry must not be able to hide which lines changed
     raw = git_output("--literal-pathspecs", "diff", "-M", "-U0", "--no-color", "--text",
                      "--no-textconv", "--no-ext-diff", base, head, "--", *paths)
     if raw is None:
         raise RuntimeError("git diff failed while reading changed lines")
-    added, gaps, removed, in_hunk = [], [], [], False
+    added, gaps, removed, follows = [], [], [], None
     for text in raw.decode("utf-8", "replace").split("\n"):
         hunk = HUNK.match(text)
         if hunk:
-            start, count, in_hunk = int(hunk[1]), int(hunk[2] or 1), True
+            start, count = int(hunk[1]), int(hunk[2] or 1)
             added.extend(range(start, start + count))
             if not count:
                 gaps.append(start)
+            follows = start if count else start + 1
         elif text.startswith("diff --git "):
-            in_hunk = False
-        elif in_hunk and text.startswith("-"):
-            removed.append(text[1:])
+            follows = None
+        elif follows is not None and text.startswith("-"):
+            removed.append([follows, text[1:]])
     return added, gaps, removed
 
 
 def new_markers(path: str, lines: list, gaps: list = (), removed: list = ()) -> dict:
     """Where this change let suppression comments reach beyond their own
-    statement: {"file": tools hidden from anywhere in the file, "above":
-    {tool: lines whose next line is hidden}, "gaps": lines something was deleted
-    after}. That is comments it added, and older ones that a deletion moved onto
-    other code. A comment hides only its own tool's findings. "*" means every tool, where line numbers cannot be relied on: a
-    link, whose content lives in another file, or unusual line breaks, which git
-    does not count."""
+    statement: {"reach": [[tool, first line, last line, rules]], "gaps": lines
+    something was deleted after}. That is comments it added, and older ones that
+    a deletion moved onto other code. A comment hides only its own tool's
+    findings, and only `rules` when it names them. Tool "*" means every tool,
+    where line numbers cannot be relied on: a link, whose content lives in
+    another file, or unusual line breaks, which git does not count."""
+    everything = {"reach": [["*", 0, sys.maxsize, ""]], "gaps": []}
     if os.path.islink(path):
-        return {"file": ["*"], "above": {}}
+        return everything
     try:
         text = Path(path).read_bytes().decode("utf-8", "replace")
     except OSError:
         return {}
     if ODD_LINE_BREAK.search(text):
-        return {"file": ["*"], "above": {}}
+        return everything
     text = text.split("\n")
-    added = [(n, text[n - 1]) for n in lines if n <= len(text)]
-    whole = [tool for tool, marker in FILE_MARKERS.items() if any(marker.search(t) for _, t in added)
-             or any(END_MARKERS[tool].search(t) for t in removed)]
-    added += [(n, text[n - 1]) for n in gaps if 0 < n <= len(text)]
-    above = {tool: found for tool, marker in ABOVE_MARKERS.items()
-             if (found := [n for n, t in added if marker.search(t)])}
-    return {"file": whole, "above": above, "gaps": list(gaps)} if whole or above or gaps else {}
+
+    def rules(match):
+        named = match.groupdict().get("rules") or ""
+        in_block = "/*" in match.string[:match.end()]
+        if in_block and "*/" not in named:
+            return ""                     # goes on over more lines: take it as every rule
+        return re.split(r"\*/|--", named)[0].strip()
+
+    def until_ended(tool, first):
+        ending = ENDING.get(tool)
+        return next((n for n in range(first, len(text) + 1) if ending and ending.search(text[n - 1])), sys.maxsize)
+
+    reach = []
+    for n in lines:
+        for tool, marker, extent in REACHING:
+            match = marker.search(text[n - 1]) if n <= len(text) else None
+            if match:
+                first = {"file": 0, "below": n, "next": n + 1}[extent]
+                last = {"file": sys.maxsize, "next": n + 1}.get(extent) or until_ended(tool, n + 1)
+                reach.append([tool, first, last, rules(match)])
+    for n in gaps:                        # what follows the comment is now something else
+        for tool, marker, extent in REACHING:
+            match = marker.search(text[n - 1]) if extent == "next" and 0 < n <= len(text) else None
+            if match:
+                reach.append([tool, n + 1, n + 1, rules(match)])
+    for follows, gone in removed:
+        for tool, ending in ENDING.items():
+            match = ending.search(gone)
+            if match:
+                reach.append([tool, follows, until_ended(tool, follows), rules(match)])
+    return {"reach": reach, "gaps": list(gaps)} if reach or gaps else {}
 
 
 def ruff_table(rev: str, path: str):
@@ -416,8 +447,8 @@ def hidden_by_comments(report: dict, strict: dict, added: dict, markers: dict | 
         marks = (markers or {}).get(path) or {}
         mine = (any(n in touched for n in added.get(path, []))
                 or any(n in touched[:-1] for n in marks.get("gaps", []))
-                or any(t in ("*", tool) for t in marks.get("file", []))
-                or first - 1 in marks.get("above", {}).get(tool, []))
+                or any(t in ("*", tool) and lo <= first <= hi and (not rules or str(f.get("rule_id")) in rules)
+                       for t, lo, hi, rules in marks.get("reach", [])))
         (new if mine else old).append(f)
     return [dict(f, hidden_by_new_comment=True) for f in new], old
 
