@@ -140,7 +140,7 @@ class TestEndToEndLoop(unittest.TestCase):
             for i in range(3):
                 conn.execute(
                     "INSERT INTO findings VALUES (?,?,?,?,?,?,?,?,?)",
-                    (f"F{i}", "run1", "LOW", "edge-case-hunter", "src/app.py",
+                    (f"F{i}", f"run{i}", "LOW", "edge-case-hunter", "src/app.py",
                      "assert used in production", "dismissed-false-positive", "", "2026-01-01"))
             conn.commit()
             conn.close()
@@ -187,6 +187,47 @@ class TestEndToEndLoop(unittest.TestCase):
             self.assertEqual(len(suppressed), 1)
             self.assertEqual(kept[0]["rule_id"], "B608")  # the real finding survives
             self.assertEqual(suppressed[0]["rule_id"], "B101")  # the noise is gone
+
+
+class TestRulesStayInTheirFile(unittest.TestCase):
+    MESSAGE = "assert used in production"
+
+    def kept_files(self, rules, files):
+        findings = [{"file": f, "message": self.MESSAGE, "rule_id": "B101"} for f in files]
+        return [f["file"] for f in PRES.apply_suppression_rules(findings, rules)[0]]
+
+    def test_path_scope_does_not_cover_other_files_with_the_same_name(self):
+        rules = [{"pattern": "assert", "file_scope": "src/app.py"}]
+        files = ["src/app.py", "./src/app.py", "/ci/repo/src/app.py", "lib/app.py", "othersrc/app.py",
+                 "src/app.pyi"]
+        self.assertEqual(self.kept_files(rules, files), ["lib/app.py", "othersrc/app.py", "src/app.pyi"])
+
+    def test_bare_name_and_directory_scopes_still_work(self):
+        files = ["tests/a.py", "src/tests/b.py", "src/a.py", "mytests/c.py"]
+        self.assertEqual(self.kept_files([{"pattern": "assert", "file_scope": "tests/"}], files),
+                         ["src/a.py", "mytests/c.py"])
+        self.assertEqual(self.kept_files([{"pattern": "assert", "file_scope": "a.py"}], files),
+                         ["src/tests/b.py", "mytests/c.py"])
+
+    def test_compiled_rules_keep_the_file_they_were_dismissed_in(self):
+        with tempfile.TemporaryDirectory() as d:
+            db, out = os.path.join(d, "fb.db"), os.path.join(d, "rules.yaml")
+            conn = sqlite3.connect(db)
+            conn.execute("CREATE TABLE findings (finding_id TEXT PRIMARY KEY, run_id TEXT, source_agent TEXT, "
+                         "file_path TEXT, trigger_condition TEXT, status TEXT)")
+            rows = [("src/app.py", self.MESSAGE)] * 3 + [(f"{x}.py", "spread thin") for x in "abc"]
+            for i, (path, trigger) in enumerate(rows):
+                conn.execute("INSERT INTO findings VALUES (?,?,?,?,?,?)",
+                             (f"F{i}", f"run{i}", "edge-case-hunter", path, trigger, "dismissed-false-positive"))
+            conn.commit()
+            conn.close()
+            with mock.patch.dict(os.environ, {"HERMAGUARD_FEEDBACK_DB": db}):
+                compiler = _load_module("cr_scope",
+                                        "tools/hermaguard-compile-rules/hermaguard-compile-rules.py")
+            with mock.patch.object(sys, "argv", ["compile", "--output", out]):
+                compiler.main()
+            rules, _ = PRES.load_suppression_rules(out)
+        self.assertEqual([(r["pattern"], r.get("file_scope")) for r in rules], [(self.MESSAGE, "src/app.py")])
 
 
 if __name__ == "__main__":

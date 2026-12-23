@@ -33,7 +33,9 @@ LANGUAGE_TOOLS = {
             "name": "bandit",
             "install_hint": "pip install bandit",
             "build_cmd": lambda files, tmpdir: [
-                "bandit", "-f", "json", "-q", *files
+                # bandit otherwise skips any path containing CVS, .tox and the
+                # like, without a word
+                "bandit", "-f", "json", "-q", "--exclude", "", *files
             ],
             "parse": "_parse_bandit",
         },
@@ -50,7 +52,7 @@ LANGUAGE_TOOLS = {
     ".ts": [
         {
             "name": "eslint",
-            "install_hint": "npm install -g eslint @typescript-eslint/parser @typescript-eslint/eslint-plugin",
+            "install_hint": "npm install -g eslint @typescript-eslint/parser typescript@5",
             "build_cmd": lambda files, tmpdir: _make_eslint_cmd(files, tmpdir, ".ts"),
             "parse": "_parse_eslint",
         },
@@ -67,7 +69,7 @@ LANGUAGE_TOOLS = {
     ".tsx": [
         {
             "name": "eslint",
-            "install_hint": "npm install -g eslint @typescript-eslint/parser @typescript-eslint/eslint-plugin",
+            "install_hint": "npm install -g eslint @typescript-eslint/parser typescript@5",
             "build_cmd": lambda files, tmpdir: _make_eslint_cmd(files, tmpdir, ".tsx"),
             "parse": "_parse_eslint",
         },
@@ -127,29 +129,44 @@ GENERIC_TOOLS = [
 ]
 
 
+# Works in ESLint 8.57, 9 and 10. Only near-certain faults are errors (HIGH, so
+# they can block a pull request); the rest depend on the project and are warnings.
+ESLINT_CONFIG = """\
+import { createRequire } from "node:module";
+const parserHome = %(home)s, typescript = %(typescript)s;
+const globals = {};
+for (const name of Object.getOwnPropertyNames(globalThis)) globals[name] = "readonly";
+for (const name of ["require", "module", "exports", "__dirname", "__filename", "window", "document",
+  "location", "history", "localStorage", "sessionStorage", "alert", "confirm", "requestAnimationFrame",
+  "cancelAnimationFrame", "getComputedStyle", "HTMLElement", "Element", "Node", "XMLHttpRequest", "FileReader",
+  "Image", "IntersectionObserver", "MutationObserver", "ResizeObserver", "self", "describe", "it", "test",
+  "expect", "beforeEach", "afterEach", "beforeAll", "afterAll", "jest"]) globals[name] = "writable";
+const languageOptions = { ecmaVersion: "latest", sourceType: "module", globals,
+  parserOptions: { ecmaFeatures: { jsx: true } } };
+if (typescript) languageOptions.parser = createRequire(parserHome)("@typescript-eslint/parser");
+export default [{
+  files: ["**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts}"],   // "**/*" alone does not select TypeScript
+  languageOptions,
+  linterOptions: { reportUnusedDisableDirectives: "off" },
+  rules: {
+    "no-dupe-keys": "error", "no-unsafe-finally": "error", "no-unsafe-negation": "error",
+    "no-unsafe-optional-chaining": "error",
+    "no-undef": typescript ? "off" : "warn", "no-unused-vars": typescript ? "off" : "warn",
+    "no-empty": "warn", "no-constant-condition": "warn", "no-prototype-builtins": "warn",
+    "require-atomic-updates": "warn",
+  },
+}];
+"""
+
+
 def _make_eslint_cmd(files, tmpdir, ext):
-    """Create a minimal ESLint config file for hermaguard-prescan and return the command."""
-    cfg_path = os.path.join(tmpdir, f"eslintrc-{ext.lstrip('.')}.json")
-    config = {
-        "env": {"es2021": True, "node": True},
-        "parser": "@typescript-eslint/parser" if ext in (".ts", ".tsx") else "espree",
-        "parserOptions": {"ecmaVersion": "latest"},
-        "plugins": ["@typescript-eslint"] if ext in (".ts", ".tsx") else [],
-        "rules": {
-            "no-unused-vars": "warn",
-            "no-undef": "error",
-            "no-empty": "error",
-            "no-unsafe-optional-chaining": "error",
-            "no-unsafe-negation": "error",
-            "no-unsafe-finally": "error",
-            "no-constant-condition": "error",
-            "no-dupe-keys": "error",
-            "no-prototype-builtins": "warn",
-            "require-atomic-updates": "error",
-        },
-    }
-    with open(cfg_path, "w") as f:
-        json.dump(config, f)
+    """Write an ESLint config into tmpdir (which must be private: ESLint runs it)
+    and return the command. The parser is looked up next to ESLint itself, since a
+    global install is not visible from another folder."""
+    cfg_path = os.path.join(tmpdir, f"eslint-{ext.lstrip('.')}.config.mjs")
+    home = os.path.realpath(find_tool("eslint") or cfg_path)
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        f.write(ESLINT_CONFIG % {"home": json.dumps(home), "typescript": json.dumps(ext in (".ts", ".tsx"))})
     return [
         "eslint", "-c", cfg_path, "-f", "json", "--no-error-on-unmatched-pattern", *files
     ]
@@ -171,6 +188,8 @@ def _parse_bandit(output: str) -> list:
             "severity": sev,
             "file": r.get("filename", ""),
             "line": r.get("line_number", 0),
+            "end_line": max(r.get("line_range") or [r.get("line_number", 0)]),
+            "start_line": min(r.get("line_range") or [r.get("line_number", 0)]),
             "message": r.get("issue_text", ""),
             "category": "security",
         })
@@ -249,6 +268,8 @@ def _parse_eslint(output: str) -> list:
     for file_entry in data:
         fname = file_entry.get("filePath", "")
         for msg in file_entry.get("messages", []):
+            if re.fullmatch(r"Definition for rule .* (was )?not found\.?", msg.get("message", "")):
+                continue                  # a comment names a plugin's rule, which this config does not load
             sev_map = {2: "HIGH", 1: "MEDIUM", 0: "LOW"}
             sev = sev_map.get(msg.get("severity", 0), "LOW")
             findings.append({
@@ -257,6 +278,7 @@ def _parse_eslint(output: str) -> list:
                 "severity": sev,
                 "file": fname,
                 "line": msg.get("line", 0),
+                "end_line": msg.get("endLine") or msg.get("line", 0),
                 "message": msg.get("message", ""),
                 "category": "quality",
             })
@@ -278,6 +300,7 @@ def _parse_semgrep(output: str) -> list:
             "severity": sev_norm,
             "file": r.get("path", ""),
             "line": r.get("start", {}).get("line", 0),
+            "end_line": r.get("end", {}).get("line", 0),
             "message": r.get("extra", {}).get("message", ""),
             "category": "security" if "owasp" in r.get("check_id", "").lower() else "quality",
         })
@@ -290,7 +313,7 @@ def _parse_gosec(output: str) -> list:
     except json.JSONDecodeError:
         return []
     findings = []
-    for issue in data.get("Issues", []) if isinstance(data, dict) else (data if isinstance(data, list) else []):
+    for issue in (data.get("Issues") or []) if isinstance(data, dict) else (data if isinstance(data, list) else []):
         findings.append({
             "tool": "gosec",
             "rule_id": issue.get("rule_id", ""),
@@ -402,7 +425,67 @@ def _safe_tool_files(files: list) -> list:
             for path in files]
 
 
-def run_tool(tool_def: dict, files: list, tmpdir: str) -> tuple[str | None, list]:
+# Flags that make each tool report findings a source comment asked it to skip.
+STRICT_FLAGS = {
+    "bandit": ["--ignore-nosec"],
+    "ruff": ["--ignore-noqa"],
+    "semgrep": ["--disable-nosem"],
+    "eslint": ["--no-inline-config"],
+    "gosec": ["-nosec"],
+}
+
+
+# Flags that make a tool ignore the settings files found in the checkout.
+ISOLATE_FLAGS = {"ruff": ["--isolated"]}
+
+
+# Tools whose whole output is one JSON document, and its type.
+JSON_OUTPUT = {"bandit": dict, "semgrep": dict, "gosec": dict, "eslint": list}
+
+
+def _unread(tool: str, output: str, stderr: str = "", files: list = ()) -> str | None:
+    """Why a cleanly finished run did not read everything, or None. These tools
+    exit normally after skipping a file or part of one, which is not a clean
+    result for it."""
+    def name_list(names):
+        return ", ".join(sorted({os.path.basename(str(n)) for n in names})[:5])
+
+    if tool == "ruff":
+        failed = re.findall(r"Failed to lint (.+?):", stderr)
+        return f"could not lint {name_list(failed)}" if failed else None
+    if tool not in JSON_OUTPUT or (tool == "gosec" and not output.strip()):
+        return None                       # gosec -quiet prints nothing when clean
+    try:
+        data = json.loads(output)
+    except ValueError:
+        return "gave output that is not JSON"
+    if not isinstance(data, JSON_OUTPUT[tool]):
+        return "gave output in an unexpected form"
+    looked_at = None                      # the files the tool says it opened
+    if tool == "bandit":
+        names = [e.get("filename") for e in data.get("errors") or []]
+        looked_at = data.get("metrics")
+    elif tool == "semgrep":
+        names = [e.get("path") or e.get("type") for e in data.get("errors") or []]
+        looked_at = (data.get("paths") or {}).get("scanned")
+    elif tool == "gosec":
+        names = list(data.get("Golang errors") or {})
+    else:
+        names = [f.get("filePath") for f in data if any(m.get("fatal") for m in f.get("messages", []))]
+        looked_at = [f.get("filePath", "") for f in data
+                     if not any(str(m.get("message", "")).startswith("File ignored") for m in f.get("messages", []))]
+    if names:
+        return "could not parse " + name_list(names)
+    if looked_at is not None:
+        seen = {os.path.realpath(p) for p in looked_at}
+        missed = [f for f in files if os.path.realpath(f) not in seen]
+        if missed:
+            return "left out " + name_list(missed)
+    return None
+
+
+def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False,
+             isolate: bool = False) -> tuple[str | None, list]:
     """Run a single tool. Returns (None, [findings]) on success or (error_msg, []) on failure."""
     if not files:
         return f"no files for {tool_def['name']}", []
@@ -411,12 +494,19 @@ def run_tool(tool_def: dict, files: list, tmpdir: str) -> tuple[str | None, list
     if not tool_path:
         return f"{tool_def['name']} not installed ({tool_def.get('install_hint', '')})", []
 
-    cmd = tool_def["build_cmd"](_safe_tool_files(files), tmpdir)
+    safe_files = _safe_tool_files(files)
+    cmd = tool_def["build_cmd"](safe_files, tmpdir)
     if not cmd:
         return f"{tool_def['name']} produced an empty command", []
     cmd[0] = tool_path
+    extra = (STRICT_FLAGS.get(tool_def["name"], []) if strict else []) + \
+            (ISOLATE_FLAGS.get(tool_def["name"], []) if isolate else [])
+    if extra:
+        # the file list is last on every command these flags apply to
+        cmd[-len(safe_files):-len(safe_files)] = extra
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
+                                env=dict(os.environ, ESLINT_USE_FLAT_CONFIG="true"))  # ESLint 8 needs telling
     except subprocess.TimeoutExpired:
         return f"{tool_def['name']} timed out", []
     except FileNotFoundError:
@@ -436,10 +526,14 @@ def run_tool(tool_def: dict, files: list, tmpdir: str) -> tuple[str | None, list
     if parser is None:
         return f"{tool_def['name']} no parser registered ({parser_name})", []
     try:
+        unread = _unread(tool_def["name"], result.stdout, result.stderr, files)
         findings = parser(result.stdout.strip())
     except Exception as e:
         return f"{tool_def['name']} parse error: {e}", []
 
+    if unread:
+        # keep what was found in the files it did read
+        return f"{tool_def['name']} {unread}", findings
     return None, findings
 
 
@@ -529,13 +623,25 @@ def _coerce_scalar(v: str):
     return v
 
 
+def _in_scope(path: str, scope: str) -> bool:
+    """A scope is a file path, a bare file name or a directory. Scanners report
+    paths relative or absolute, so match whole path segments from either end."""
+    path = "/" + path.replace("\\", "/").removeprefix("./").lstrip("/")
+    scope = scope.replace("\\", "/").removeprefix("./").strip("/")
+    if not scope:
+        return True
+    return (path.endswith("/" + scope)            # the file, or a bare name
+            or f"/{scope}/" in path)              # a directory
+
+
 def apply_suppression_rules(findings: list, rules: list) -> tuple[list, list]:
     """Filter findings against compiled suppression rules.
 
     A finding is suppressed when ALL of:
       - rule.pattern (case-insensitive substring) appears in the finding's
         message, AND
-      - rule.file_scope is empty or equals the finding's file basename/dir.
+      - rule.file_scope is empty, or names the finding's file or a directory
+        holding it (see _in_scope).
     Suppressed findings are dropped from the output and listed in stats.
     Returns (kept_findings, suppressed_findings).
     """
@@ -551,8 +657,7 @@ def apply_suppression_rules(findings: list, rules: list) -> tuple[list, list]:
             if not pat:
                 continue
             scope = str(r.get("file_scope", "") or "")
-            scope_ok = (not scope) or (scope and (scope in fname or os.path.basename(fname) == os.path.basename(scope)))
-            if pat in hay and scope_ok:
+            if pat in hay and _in_scope(fname, scope):
                 dropped = True
                 break
         if dropped:
@@ -584,7 +689,8 @@ def derive_state(*, requested: int, in_scope: int, examined_in_scope: int,
 
 
 def run_prescan(files: list, restrict_tools: list | None = None,
-                rules_path: str | None = None, check_exists: bool = True) -> dict:
+                rules_path: str | None = None, check_exists: bool = True,
+                strict: bool = False, isolate: bool = False) -> dict:
     """Main entry point. Run all applicable tools on given files.
 
     Returns the output dict. `stats.state` says how far the result can be
@@ -629,6 +735,8 @@ def run_prescan(files: list, restrict_tools: list | None = None,
         if entry not in tools_skipped:
             tools_skipped.append(entry)
 
+    mode = {name: True for name, on in (("strict", strict), ("isolate", isolate)) if on}
+
     # Language tools, one run per (tool, extension) so no group is dropped.
     for ext, g in groups.items():
         for tool in g["tools"]:
@@ -638,11 +746,13 @@ def run_prescan(files: list, restrict_tools: list | None = None,
                 for f in g["files"]:
                     failures.setdefault(f, []).append(f"{tool['name']} not installed")
                 continue
-            err, findings = run_tool(tool, g["files"], tempfile.gettempdir())
+            with tempfile.TemporaryDirectory(prefix="hermaguard-prescan-") as scratch:
+                err, findings = run_tool(tool, g["files"], scratch, **mode)
             if err:
                 note_skipped(f"{tool['name']} ({err})")
                 for f in g["files"]:
                     failures.setdefault(f, []).append(err)
+                all_findings.extend(findings)
                 continue
             note_run(tool["name"])
             all_findings.extend(findings)
@@ -654,11 +764,13 @@ def run_prescan(files: list, restrict_tools: list | None = None,
     generic_allowed = restrict_tools is None or "semgrep" in restrict_tools
     pending = [f for f in present if f in grouped and "semgrep" not in records[f]["examined_by"]]
     if generic_allowed and pending and find_tool("semgrep"):
-        err, findings = run_tool(GENERIC_TOOLS[0], pending, tempfile.gettempdir())
+        with tempfile.TemporaryDirectory(prefix="hermaguard-prescan-") as scratch:
+            err, findings = run_tool(GENERIC_TOOLS[0], pending, scratch, **mode)
         if err:
             note_skipped(f"semgrep-generic ({err})")
             for f in pending:
                 failures.setdefault(f, []).append(err)
+            all_findings.extend(findings)
         else:
             note_run("semgrep")
             all_findings.extend(findings)
@@ -751,6 +863,14 @@ def main():
         help="Path to compiled suppression rules (hermaguard-compile-rules output). Default: .kensei/hermaguard-rules.yaml or hermaguard-rules.yaml in cwd."
     )
     parser.add_argument(
+        "--ignore-inline-suppressions", action="store_true",
+        help="Report findings that source comments (nosec, noqa, nosemgrep, eslint-disable) ask tools to skip."
+    )
+    parser.add_argument(
+        "--ignore-repo-settings", action="store_true",
+        help="Run ruff without the checkout's ruff settings."
+    )
+    parser.add_argument(
         "--version", action="version", version=f"%(prog)s {VERSION}"
     )
     args = parser.parse_args()
@@ -777,7 +897,9 @@ def main():
         }
     else:
         restrict = [t.strip() for t in args.tools.split(",")] if args.tools else None
-        output = run_prescan(files, restrict, rules_path=args.rules)
+        output = run_prescan(files, restrict, rules_path=args.rules,
+                             strict=args.ignore_inline_suppressions,
+                             isolate=args.ignore_repo_settings)
 
     # Write output
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)

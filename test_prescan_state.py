@@ -2,6 +2,8 @@
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -179,6 +181,150 @@ class RunPrescanStates(unittest.TestCase):
         data = json.loads(Path(out_path).read_text())
         self.assertEqual(data["stats"]["state"], "out_of_scope")
         self.assertEqual(data["files"], [])
+
+
+class UnreadableOutput(unittest.TestCase):
+    """A tool that exits cleanly without reading a file has not cleared it."""
+
+    mod = load()
+
+    def run_tool(self, name, stdout, returncode=0, stderr=""):
+        tool = {"name": name, "parse": f"_parse_{name}", "build_cmd": lambda files, tmp: [name, *files]}
+        done = subprocess.CompletedProcess([name], returncode, stdout, stderr)
+        with mock.patch.object(self.mod, "find_tool", return_value="/bin/true"), \
+                mock.patch.object(self.mod.subprocess, "run", return_value=done):
+            return self.mod.run_tool(tool, ["a.x"], "/tmp")
+
+    def test_output_that_is_not_json_is_an_error(self):
+        for name in ("bandit", "semgrep", "gosec", "eslint", "ruff"):
+            for text in ("Traceback: boom", "{", "3"):
+                with self.subTest(tool=name, text=text):
+                    self.assertTrue(self.run_tool(name, text)[0])
+
+    def test_empty_output_is_an_error_except_for_quiet_gosec(self):
+        for name in ("bandit", "semgrep", "eslint"):
+            with self.subTest(tool=name):
+                self.assertTrue(self.run_tool(name, "")[0])
+        self.assertIsNone(self.run_tool("gosec", "")[0])
+
+    def test_files_the_tool_could_not_read_are_named_and_findings_kept(self):
+        hit = {"check_id": "r", "path": "b.ts", "start": {"line": 1}, "extra": {"severity": "ERROR"}}
+        err, found = self.run_tool("semgrep", json.dumps(
+            {"results": [hit], "errors": [{"level": "warn", "type": ["PartialParsing", []], "path": "a.ts"}]}))
+        self.assertIn("a.ts", err)
+        self.assertEqual(len(found), 1)
+        err, _ = self.run_tool("gosec", json.dumps(
+            {"Issues": [], "Golang errors": {"/w/a.go": [{"line": 1, "error": "expected"}]}}))
+        self.assertIn("a.go", err)
+        err, _ = self.run_tool("eslint", json.dumps(
+            [{"filePath": "/w/a.js", "messages": [{"fatal": True, "severity": 2, "message": "Parsing error"}]}]))
+        self.assertIn("a.js", err)
+
+    def test_files_a_tool_left_out_are_unread(self):
+        for name, text in (("bandit", '{"results": [], "errors": [], "metrics": {"_totals": {}}}'),
+                           ("semgrep", '{"results": [], "errors": [], "paths": {"scanned": ["other.x"]}}'),
+                           ("eslint", "[]"),
+                           ("eslint", '[{"filePath": "a.x", "messages": [{"message": "File ignored because of x"}]}]')):
+            with self.subTest(tool=name, text=text):
+                err, _ = self.run_tool(name, text)
+                self.assertIn("a.x", err or "")
+        for name, text in (("bandit", '{"results": [], "errors": [], "metrics": {"././a.x": {}, "_totals": {}}}'),
+                           ("semgrep", '{"results": [], "errors": [], "paths": {"scanned": ["a.x"]}}')):
+            with self.subTest(tool=name, text=text):
+                self.assertEqual(self.run_tool(name, text), (None, []))
+
+    def test_file_ruff_could_not_lint_is_unread(self):
+        err, _ = self.run_tool("ruff", "[]", stderr="warning: Failed to lint a.x: stream did not contain valid UTF-8\n")
+        self.assertIn("a.x", err or "")
+
+    def test_bandit_is_told_not_to_exclude_folders(self):
+        cmd = self.mod.LANGUAGE_TOOLS[".py"][0]["build_cmd"](["CVS/a.py"], "/tmp")
+        self.assertEqual(cmd[cmd.index("--exclude") + 1], "")
+
+    def test_findings_survive_when_the_fallback_semgrep_scan_is_incomplete(self):
+        hit = {"tool": "semgrep", "rule_id": "r", "severity": "HIGH", "file": "a.go", "line": 1, "message": "m"}
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.go")
+            Path(path).write_text("package a\n")
+            with mock.patch.object(self.mod, "find_tool", side_effect=lambda n: "/x" if n == "semgrep" else None), \
+                    mock.patch.object(self.mod, "run_tool", return_value=("semgrep could not parse b.go", [hit])):
+                out = self.mod.run_prescan([path])
+        self.assertEqual([f["message"] for f in out["findings"]], ["m"])
+        self.assertNotEqual(out["stats"]["state"], "complete")
+
+    def test_clean_output_is_still_clean(self):
+        for name, text in (("bandit", '{"results": [], "errors": []}'), ("semgrep", '{"results": [], "errors": []}'),
+                           ("gosec", '{"Issues": [], "Golang errors": {}}'), ("gosec", '{"Issues": null}'),
+                           ("eslint", '[{"filePath": "a.x", "messages": []}]'), ("ruff", "[]")):
+            with self.subTest(tool=name, text=text):
+                self.assertEqual(self.run_tool(name, text), (None, []))
+
+
+def eslint_with_parser():
+    """The real ESLint, when it and the TypeScript parser are installed together."""
+    path = os.environ.get("HERMAGUARD_TEST_ESLINT") or shutil.which("eslint")
+    home = Path(os.path.realpath(path)).parents[2] if path else None
+    return path if home and (home / "@typescript-eslint" / "parser").is_dir() else None
+
+
+class RealEslint(unittest.TestCase):
+    """The config was once one that current ESLint could not load, and every test used a stand-in."""
+
+    mod = load()
+
+    def scan(self, name, text, **mode):
+        with tempfile.TemporaryDirectory() as d:
+            old = os.getcwd()
+            os.chdir(d)
+            try:
+                Path(name).parent.mkdir(parents=True, exist_ok=True)
+                Path(name).write_text(text)
+                find = lambda n: eslint_with_parser() if n == "eslint" else None
+                with mock.patch.object(self.mod, "find_tool", side_effect=find):
+                    out = self.mod.run_prescan([name], restrict_tools=["eslint"], **mode)
+            finally:
+                os.chdir(old)
+        return out["stats"]["state"], [(f["rule_id"], f["severity"], f["line"]) for f in out["findings"]]
+
+    @unittest.skipUnless(eslint_with_parser(), "needs eslint and @typescript-eslint/parser")
+    def test_ordinary_files_scan_clean(self):
+        for name, text in (("a.js", "import fs from 'fs';\nconsole.log(fs, process.env.A, document.title);\n"),
+                           ("b.js", "const fs = require('fs');\nmodule.exports = { fs };\n"),
+                           ("c.js", "export const App = () => <div>{window.name}</div>;\n"),
+                           ("d.ts", "export interface A { x: number }\nexport const f = (a: A): string => String(a.x);\n"),
+                           ("e.tsx", "export const App = (p: { n: string }) => <b>{p.n}</b>;\n"),
+                           (".github/scripts/f.js", "export default 1;\n"),
+                           ("g.js", "// eslint-disable-next-line react-hooks/exhaustive-deps\nexport default 1;\n")):
+            with self.subTest(name=name):
+                self.assertEqual(self.scan(name, text), ("complete", []))
+
+    @unittest.skipUnless(eslint_with_parser(), "needs eslint and @typescript-eslint/parser")
+    def test_faults_are_found_and_broken_files_are_not_clean(self):
+        for name in ("a.js", "a.ts", "a.tsx"):
+            with self.subTest(name=name):
+                self.assertEqual(self.scan(name, "export const a = {\n  x: 1,\n  x: 2 };\n"),
+                                 ("complete", [("no-dupe-keys", "HIGH", 3)]))
+                self.assertNotEqual(self.scan(name, "const = {{;\n")[0], "complete")
+        hidden = "// eslint-disable-next-line no-dupe-keys\nexport const a = { x: 1, x: 2 };\n"
+        self.assertEqual(self.scan("a.js", hidden), ("complete", []))
+        self.assertEqual(self.scan("a.js", hidden, strict=True), ("complete", [("no-dupe-keys", "HIGH", 2)]))
+
+    def test_config_goes_in_a_private_folder(self):
+        folders = []
+        def fake(tool, files, tmpdir, **mode):
+            folders.append((tmpdir, os.stat(tmpdir).st_mode & 0o077))
+            return None, []
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.js")
+            Path(path).write_text("1;\n")
+            with mock.patch.object(self.mod, "find_tool", return_value="/x"), \
+                    mock.patch.object(self.mod, "run_tool", side_effect=fake):
+                self.mod.run_prescan([path])
+        self.assertTrue(folders)
+        for folder, others in folders:
+            self.assertNotEqual(folder, tempfile.gettempdir())
+            self.assertEqual(others, 0)
+            self.assertFalse(os.path.exists(folder))
 
 
 if __name__ == "__main__":

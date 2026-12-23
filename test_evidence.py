@@ -359,7 +359,8 @@ class VerifiedNeedsTheVerifiersRecord(unittest.TestCase):
         # Older verifier versions accepted EITHER signal, so a PoC that merely
         # crashed got a VERIFIED record although the expected output never
         # appeared. Such a record must not confirm a finding.
-        (self.ev / "poc.py").write_text("raise RuntimeError('unrelated crash')\n")
+        (self.ev / "poc.py").write_text("from app import Account\nAccount().withdraw(1)\n"
+                                        "raise RuntimeError('unrelated crash')\n")
         target = str(self.repo / "src" / "app.py")
         evidence = VER.run_poc(str(self.ev / "poc.py"), target, expect_fail=True)   # VERIFIED: non-zero exit
         self.assertEqual(evidence["verdict"], VER.VERIFIED)

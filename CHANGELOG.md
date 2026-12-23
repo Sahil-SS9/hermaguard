@@ -6,6 +6,62 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed - a change could switch off the check reviewing it
+
+- **Security:** the Action loaded `hermaguard-rules.yaml` from the pull request
+  checkout. Rules now come from the base branch.
+- **Security:** `# nosec`, `# noqa`, `nosemgrep` or `eslint-disable` added by a
+  pull request removed findings. A second pass ignores them and counts what was
+  hidden in code the change touched, or that a comment reaches because of it.
+  Comments that only lower a finding's severity are treated the same way.
+- **JavaScript and TypeScript pull requests always failed.** The ESLint config was
+  in a format ESLint 9 and 10 cannot load, so the scan was `unavailable`. It now
+  loads in 8.57, 9 and 10, and the Action pins the major version. Only four
+  near-certain faults block; the other rules are warnings.
+- **Security:** bandit silently skipped any path containing `CVS`, `.tox` and
+  similar, such as `CVSS/score.py`. A file any scanner leaves out now makes the
+  scan `partial`.
+- **Security:** a `ruff.toml` or `[tool.ruff]` edit could silence ruff. The
+  second pass then runs ruff without the repository's settings. This covers
+  files those settings pull in with `extend`, whatever their name.
+- A file that bandit, Semgrep, gosec or ESLint could not parse, or output that is
+  not valid, makes the scan `partial` instead of `complete`.
+- The comment shows repository paths, not the runner's folders.
+- New pre-scan options: `--ignore-inline-suppressions`, `--ignore-repo-settings`.
+
+### Added
+
+- Benchmark cases built from real pull requests (`tools/hermaguard-benchmark/real/`):
+  nine defects a maintainer fixed, each with a fixed and a planted-comment
+  variant, scored against a plain-prompt control.
+
+### Fixed - verdicts and feedback that said more than was shown
+
+- **`VERIFIED` and `REFUTED` require that the target code ran.** A PoC that only
+  raised the expected error, or only printed the file, was `VERIFIED`. Verifier records made by older
+  versions are no longer admitted: re-run the PoC. New `--control` option.
+- **A traceback is never `REFUTED`.** A thread that crashed while the program
+  exited cleanly was called a likely false positive.
+- **`REFUTED` needs the cited line to have run,** with no error leaving its
+  function. A PoC that returned early or swallowed the error was `REFUTED`.
+- **Non-Python targets:** only a launch can be seen, so `VERIFIED` needs
+  `--expect-output` and `REFUTED` is never given. They run without the memory cap,
+  which stopped node and ASan from starting.
+- **A finding cannot skip the gate by leaving out its class.** `--check-report`
+  fails a version 2 report whose findings have no recognisable class id.
+- **The process cap works on a busy desktop.** It counts tasks `/proc` does not
+  list, and leaves 256 spare.
+- **A later run no longer overwrites earlier findings.** Repeated ids are stored
+  as `<run_id>/<id>`; `accept_finding` takes an optional `run_id`.
+- **Suppression rules stay in one file.** A rule needs the same warning
+  dismissed in the same file in three runs, not three clicks. `file_scope` matches
+  whole path segments. Rules compiled earlier have no scope: compile them again.
+- **The sanitiser no longer overwrites same-named files,** or a source file when
+  the output folder is the source folder, and catches
+  instructions after code and inside strings.
+- Skill text: reviewers read sanitised copies and report what they checked;
+  added review lessons.
+
 ### Fixed - verifier verdicts on busy machines and on crashes
 
 - **A PoC that starts a thread or a process can run.** The sandbox capped the

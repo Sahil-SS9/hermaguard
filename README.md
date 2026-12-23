@@ -38,10 +38,10 @@ Adversarial bug-hunting code review for AI agents. Deterministic pre-scan + 3 pa
 v2.1 adds the **accountability layer** — the review can no longer claim things without proving them:
 
 - **Coverage checklist:** every report accounts for all 32 bug classes (MITRE 2024 CWE Top 25 + races, async gaps, partial writes). Each class gets exactly one status — finding, clean, or N/A-with-reason. Gaps fail the check.
-- **Verified findings:** agents write a proof-of-concept; `hermaguard-verify` runs it in a hardened sandbox (empty env, rlimits, kill-on-timeout) and verdicts VERIFIED / REFUTED / UNVERIFIED from execution output — never model self-report. Hard classes (races, async, partial writes) cannot ship without VERIFIED evidence.
+- **Verified findings:** agents write a proof-of-concept; `hermaguard-verify` runs it in a hardened sandbox (empty env, rlimits, kill-on-timeout) and verdicts VERIFIED / REFUTED / UNVERIFIED from execution output — never model self-report. The code under test must actually run for a verdict to count. Hard classes (races, async, partial writes) cannot ship without VERIFIED evidence. The sandbox does not block the network or file reads.
 - **Regression gate:** benchmark corpus grown 5 → 25 bugs covering every claimed class. Scoring is deterministic class-matching — no keyword fuzz, no gamed scores.
 - **L0–L6 harm grader:** deterministic action-graded severity per finding (taxonomy from arXiv:2607.07474).
-- **Closed learning loop:** dismiss a false positive 3× → compiled suppression rule → prescan applies it on every future run. Suppression is always visible in stats.
+- **Closed learning loop:** dismiss the same false positive in three runs for one file → compiled suppression rule for that file → prescan applies it on every future run. Suppression is always visible in stats.
 - **Research pre-passes:** locate (SHERLOC-style fault localization, arXiv:2606.24820), role-patterns (agent-specific SAST rules, CLAWAUDIT lesson), sanitize (CodeSentinel-style prompt-injection defense, arXiv:2606.19235).
 - **Trajectory audit:** `hermaguard-trajectory` scans a skill-creation trajectory for approval-gate bypasses, outputs produced without a required verification step, and deprecated tool invocations. Configurable policy, structured findings with rule ID, severity, evidence and remediation. A clean trajectory produces zero findings.
 - **CI on itself, pip packaging** with 10 console scripts, and 160 tests across 8 suites.
@@ -56,7 +56,7 @@ See [docs/architecture.html](docs/architecture.html) for the full pipeline diagr
 - **Feedback MCP server:** Track which findings get fixed vs dismissed. Query agent precision (computed over triaged findings only) over time. Auto-generate suppression rules for repeatedly false-positive patterns.
 - **Benchmark suite (score-only):** Seeded corpus of bugs with ground truth; scores any harness's `--json` output for precision/recall/F1/severity accuracy and writes an HTML report. It does NOT run HermaGuard itself (it's a skill, not a binary) — your harness produces the report, the benchmark scores it.
 - **GitHub Action:** Runs the deterministic pre-scan and posts findings as PR comments; optionally blocks merge on CRITICAL. The LLM review is interactive and is not run inside CI (the action is honest about this).
-- **Suppression rules:** Dismiss a pattern 3 times → it becomes a rule that future runs skip. Reduces false positive noise.
+- **Suppression rules:** Dismiss the same warning in the same file in three runs → it becomes a rule, for that file, that future runs skip.
 - **AGENTS.md linter:** A regex keyword/structure heuristic inspired by (not derived from) the Instructions-as-Code criteria. A high score is necessary, not sufficient.
 
 ## What it does
@@ -182,6 +182,8 @@ Replace `<full-commit-sha>` with the 40-character commit you reviewed.
 **Do not run this on `pull_request_target`.** That trigger gives code from a fork access to your secrets and a write token. Plain `pull_request` runs fork code with a read-only token, which is what a scanner needs.
 
 The check reports one of four states: `complete`, `partial`, `unavailable` or `out_of_scope`. "No issues found" appears only for `complete`. With `block_on: HIGH` (the default) or `CRITICAL`, a partial or unavailable scan fails the check, and a change with nothing the scanner covers passes but is labelled "not reviewed". The bundled scanners report `HIGH`/`MEDIUM`/`LOW` and none currently reports `CRITICAL`, which is why the default is `HIGH`: `block_on: CRITICAL` cannot fail on a scanner finding.
+
+**Settings inside the change do not silence the check.** Suppression rules are read from the base branch, so a rules file added by a pull request has no effect until it is merged. A second pass ignores `# nosec`, `# noqa`, `nosemgrep` and `eslint-disable`: a hidden finding still counts if the pull request changed any line of it or added a comment that reaches it, and older ones are shown as a number. If the pull request edits ruff's settings, that pass ignores them too. Other scanner settings can still affect results, so the comment names any that changed. On `pull_request`, GitHub runs the workflow file as the pull request has it, so a change can still edit or remove the job itself: protect `.github/` with a ruleset or CODEOWNERS review.
 
 CI runs the deterministic pre-scan only. The full adversarial review is interactive (`/hermaguard`); the Action never calls an LLM.
 

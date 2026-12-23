@@ -20,6 +20,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -28,6 +29,34 @@ from pathlib import Path
 # tools/hermaguard-prescan/hermaguard-prescan.py).
 SCANNABLE_EXTS = {".py", ".ts", ".tsx", ".js", ".go", ".rs", ".java"}
 ZERO_SHA = "0" * 40
+
+# Suppression rules are read from the base revision, never from the change.
+RULES_PATHS = (".kensei/hermaguard-rules.yaml", "hermaguard-rules.yaml")
+# Files that can change what a scanner reports. A change that edits one is
+# called out in the comment for a person to check.
+SCANNER_SETTINGS = ("*hermaguard-rules.yaml", "*hermaguard.yaml", "*ruff.toml", "*pyproject.toml",
+                    "*.bandit", "*.semgrepignore", "*.eslintrc*", "*eslint.config.*",
+                    "*.gosec*", "*clippy.toml")
+HUNK = re.compile(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@")
+# Comments that hide findings away from their own line: (tool, pattern, how far
+# they reach). One on a line of the finding itself needs no pattern: that line
+# was changed. For ESLint, `rules` is what follows and may name single rules.
+RULES = r"(?P<rules>.*)"
+REACHING = [
+    ("ruff", re.compile(r"#\s*(ruff|flake8)\s*:\s*noqa\b", re.I), "file"),
+    ("ruff", re.compile(r"#\s*ruff\s*:\s*(disable|ignore)\b", re.I), "below"),
+    ("eslint", re.compile(r"eslint-disable(?!-(next-)?line)\b" + RULES), "below"),
+    ("eslint", re.compile(r"/\*(?!.*\*/).*eslint-disable-next-line"), "below"),     # ends on a later line
+    ("eslint", re.compile(r"(/\*|^)\s*eslint\s" + RULES), "file"),
+    ("eslint", re.compile(r"(/\*|^)\s*(globals?|exported)\s"), "file"),
+    ("eslint", re.compile(r"eslint-disable-next-line\b" + RULES), "next"),
+    ("semgrep", re.compile(r"\bnosem(grep)?\b", re.I), "next"),
+    ("gosec", re.compile(r"#\s*nosec\b|\bgosec:disable\b"), "below"),      # the whole block that follows
+]
+# These end one. Deleting it lets the earlier comment reach further down.
+ENDING = {"ruff": re.compile(r"#\s*ruff\s*:\s*enable\b", re.I), "eslint": re.compile(r"eslint-enable\b" + RULES),
+          "gosec": re.compile(r"\bgosec:enable\b")}
+ODD_LINE_BREAK = re.compile("\r(?!\n)|[\u2028\u2029]")
 
 
 def parse_patterns(raw: str) -> list[str]:
@@ -76,6 +105,186 @@ def git_changed(base: str, head: str) -> list[str]:
             for n in proc.stdout.split(b"\0") if n]
 
 
+def git_output(*args: str) -> bytes | None:
+    """Raw stdout of a git command, or None when it fails."""
+    proc = subprocess.run(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def rules_from_base(base: str, target: Path) -> str | None:
+    """Copy the base revision's suppression rules to `target`. Returns the path
+    they came from, or None (and no file) when the base has no rules."""
+    target.unlink(missing_ok=True)
+    for candidate in RULES_PATHS:
+        content = git_output("show", f"{base}:{candidate}")
+        if content is not None:
+            target.write_bytes(content)
+            return candidate
+    return None
+
+
+def changed_names(base: str, head: str) -> list[tuple[str | None, str]]:
+    """(old path or None, path) for every changed file, renames paired."""
+    raw = git_output("diff", "-z", "-M", "--name-status", base, head, "--")
+    if raw is None:
+        raise RuntimeError("git diff --name-status failed")
+    fields = [f.decode("utf-8", "surrogateescape") for f in raw.split(b"\0") if f]
+    pairs, i = [], 0
+    while i < len(fields):
+        status = fields[i]
+        if status[:1] in ("R", "C"):
+            pairs.append((fields[i + 1], fields[i + 2]))
+            i += 3
+        else:
+            pairs.append((None, fields[i + 1]))
+            i += 2
+    return pairs
+
+
+def changed_lines(base: str, head: str, old: str | None, path: str) -> tuple[list, list, list]:
+    """What this change did to `path`: the line numbers at head it added or
+    edited, the line numbers it only deleted something after, and every line it
+    removed as [first line at head that now follows, text]."""
+    paths = [p for p in (old, path) if p]
+    # --text: a .gitattributes entry must not be able to hide which lines changed
+    raw = git_output("--literal-pathspecs", "diff", "-M", "-U0", "--no-color", "--text",
+                     "--no-textconv", "--no-ext-diff", base, head, "--", *paths)
+    if raw is None:
+        raise RuntimeError("git diff failed while reading changed lines")
+    added, gaps, removed, follows = [], [], [], None
+    for text in raw.decode("utf-8", "replace").split("\n"):
+        hunk = HUNK.match(text)
+        if hunk:
+            start, count = int(hunk[1]), int(hunk[2] or 1)
+            added.extend(range(start, start + count))
+            if not count:
+                gaps.append(start)
+            follows = start if count else start + 1
+        elif text.startswith("diff --git "):
+            follows = None
+        elif follows is not None and text.startswith("-"):
+            removed.append([follows, text[1:]])
+    return added, gaps, removed
+
+
+def rule_names(text: str) -> set:
+    return set(re.split(r"[\s,:\"'{}\[\]]+", text)) - {""}
+
+
+def new_markers(path: str, lines: list, gaps: list = (), removed: list = ()) -> dict:
+    """Where this change let suppression comments reach beyond their own
+    statement: {"reach": [[tool, first line, last line, rules]], "gaps": lines
+    something was deleted after}. That is comments it added, and older ones that
+    a deletion moved onto other code. A comment hides only its own tool's
+    findings, and only `rules` when it names them. Tool "*" means every tool,
+    where line numbers cannot be relied on: a link, whose content lives in
+    another file, or unusual line breaks, which git does not count."""
+    everything = {"reach": [["*", 0, sys.maxsize, ""]], "gaps": []}
+    if os.path.islink(path):
+        return everything
+    try:
+        text = Path(path).read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return {}
+    if ODD_LINE_BREAK.search(text):
+        return everything
+    text = text.split("\n")
+
+    def rules(match):
+        named = match.groupdict().get("rules") or ""
+        in_block = "/*" in match.string[:match.end()]
+        if in_block and "*/" not in named:
+            return ""                     # goes on over more lines: take it as every rule
+        return re.split(r"\*/|--", named)[0].strip()
+
+    # A comment that reaches down is taken to reach the end of the file. Finding
+    # where it stops means parsing comments: words in a string or a description
+    # can look like an "enable", and then a hidden finding would not count.
+    reach = []
+    for n in lines:
+        for tool, marker, extent in REACHING:
+            match = marker.search(text[n - 1]) if n <= len(text) else None
+            if match:
+                first = {"file": 0, "below": n, "next": n + 1}[extent]
+                reach.append([tool, first, n + 1 if extent == "next" else sys.maxsize, rules(match)])
+    for n in gaps:                        # what follows the comment is now something else
+        for tool, marker, extent in REACHING:
+            match = marker.search(text[n - 1]) if extent == "next" and 0 < n <= len(text) else None
+            if match:
+                reach.append([tool, n + 1, n + 1, rules(match)])
+    for follows, gone in removed:
+        for tool, ending in ENDING.items():
+            match = ending.search(gone)
+            if match:
+                reach.append([tool, follows, sys.maxsize, rules(match)])
+    return {"reach": reach, "gaps": list(gaps)} if reach or gaps else {}
+
+
+def ruff_table(rev: str, path: str):
+    """The [tool.ruff] table of a pyproject.toml at `rev`; the raw bytes when it
+    cannot be parsed, so that any edit then counts as a change."""
+    raw = git_output("show", f"{rev}:{path}")
+    if raw is None:
+        return None
+    try:
+        import tomllib  # Python 3.11+
+        return tomllib.loads(raw.decode("utf-8")).get("tool", {}).get("ruff")
+    except (ImportError, ValueError):
+        return raw
+
+
+RUFF_CONFIGS = ("ruff.toml", ".ruff.toml", "pyproject.toml")
+
+
+def ruff_extended_files(rev: str) -> tuple[set, bool]:
+    """Files at `rev` that ruff settings pull in with `extend`, which can have any
+    name, and whether some of them could not be worked out."""
+    listing = git_output("ls-tree", "-r", "-z", "--name-only", rev)
+    if listing is None:
+        return set(), True
+    names = [n.decode("utf-8", "surrogateescape") for n in listing.split(b"\0")]
+    queue = [n for n in names if os.path.basename(n) in RUFF_CONFIGS]
+    seen, extended, unsure = set(queue), set(), False
+    while queue:
+        path = queue.pop()
+        raw = git_output("show", f"{rev}:{path}")
+        if raw is None or b"ruff" not in raw + path.encode("utf-8", "replace") and path not in extended:
+            continue
+        try:
+            import tomllib  # Python 3.11+
+            table = tomllib.loads(raw.decode("utf-8"))
+            if os.path.basename(path) == "pyproject.toml":
+                table = table.get("tool", {}).get("ruff", {})
+            target = table.get("extend")
+        except (ImportError, ValueError, AttributeError):
+            unsure = True
+            continue
+        if not isinstance(target, str):
+            continue
+        if target.startswith(("/", "~")) or "$" in target:
+            unsure = True               # depends on the machine
+            continue
+        target = os.path.normpath(os.path.join(os.path.dirname(path), target))
+        extended.add(target)
+        if target not in seen:
+            seen.add(target)
+            queue.append(target)
+    return extended, unsure
+
+
+def ruff_settings_changed(base: str, head: str, pairs: list, extended=(), unsure: bool = False) -> bool:
+    if unsure or any(p in extended for pair in pairs for p in pair):
+        return True
+    for old, new in pairs:
+        name = os.path.basename(new)
+        if name in ("ruff.toml", ".ruff.toml") or (old and os.path.basename(old) in ("ruff.toml", ".ruff.toml")):
+            return True
+        if "pyproject.toml" in (name, os.path.basename(old or "")):
+            if ruff_table(base, old or new) != ruff_table(head, new):
+                return True
+    return False
+
+
 def classify(changed: list[str], patterns: list[str], max_files: int) -> dict:
     in_scope, skipped_pattern, not_scannable = [], [], []
     for path in changed:
@@ -118,6 +327,23 @@ def cmd_select(env) -> int:
     manifest["base"], manifest["head"] = base, head
 
     scan_list = [] if manifest["over_cap"] else manifest["in_scope"]
+    manifest["rules_source"] = rules_from_base(base, work / "rules.yaml")
+    # Scanners read the checkout, which on pull_request is a merge commit whose
+    # line numbers can differ from `head`. Compare the base with what is scanned.
+    scanned = (git_output("rev-parse", "HEAD") or head.encode()).decode().strip()
+    pairs = changed_names(base, scanned)
+    old_name = {new: old for old, new in pairs}
+    changes = {p: changed_lines(base, scanned, old_name.get(p), p) for p in scan_list}
+    manifest["added_lines"] = {p: added for p, (added, _, _) in changes.items()}
+    manifest["new_markers"] = {p: new_markers(p, *change) for p, change in changes.items()}
+    marker = work / "ruff_settings_changed"
+    marker.unlink(missing_ok=True)
+    extended, unsure = ruff_extended_files(scanned)
+    if ruff_settings_changed(base, scanned, pairs, extended, unsure):
+        marker.write_text("yes\n")
+    manifest["settings_edited"] = sorted({
+        p for pair in pairs for p in pair
+        if p and (p in extended or any(fnmatch.fnmatchcase(p, pat) for pat in SCANNER_SETTINGS))})
     (work / "files.list").write_bytes(
         b"\0".join(p.encode("utf-8", "surrogateescape") for p in scan_list))
     (work / "manifest.json").write_text(
@@ -187,6 +413,48 @@ def norm_severity(raw) -> str:
     return sev if sev in SEVERITIES else "LOW"
 
 
+def repo_path(name) -> str:
+    """Scanners report ./a.py, a.py or an absolute path; make them comparable."""
+    return os.path.relpath(os.path.realpath(str(name)), os.path.realpath(os.getcwd()))
+
+
+def finding_key(f: dict) -> tuple:
+    return (f.get("tool"), f.get("rule_id"), repo_path(f.get("file", "")), f.get("line"))
+
+
+def hidden_by_comments(report: dict, strict: dict, added: dict, markers: dict | None = None) -> tuple[list, list]:
+    """Findings the comment-ignoring scan sees and the normal one does not, or
+    rates lower, split into those this change is responsible for and those that
+    were hidden before it.
+
+    A marker can sit on any line of a statement, on the line above, or at the top
+    of a file, while the finding is reported on another line. So the change is
+    responsible when it touched any line of the finding, or added a marker that
+    reaches it."""
+    def rank(f):
+        return SEVERITIES.index(norm_severity(f.get("severity")))    # 0 is the worst
+
+    paths = {repo_path(p): p for p in added}     # a link is reported under its real name or its own
+    seen: dict = {}
+    for f in report["findings"]:
+        seen[finding_key(f)] = min(rank(f), seen.get(finding_key(f), len(SEVERITIES)))
+    new, old = [], []
+    for f in strict["findings"]:
+        if seen.get(finding_key(f), len(SEVERITIES)) <= rank(f):
+            continue
+        path = paths.get(repo_path(f.get("file", "")))
+        line = f.get("line") or 0
+        first, tool = f.get("start_line") or line, f.get("tool")
+        touched = range(first, max(f.get("end_line") or 0, line) + 1)
+        marks = (markers or {}).get(path) or {}
+        mine = (any(n in touched for n in added.get(path, []))
+                or any(n in touched[:-1] for n in marks.get("gaps", []))
+                or any(t in ("*", tool) and lo <= first <= hi and (not rules or str(f.get("rule_id")) in rule_names(rules))
+                       for t, lo, hi, rules in marks.get("reach", [])))
+        (new if mine else old).append(f)
+    return [dict(f, hidden_by_new_comment=True) for f in new], old
+
+
 def count_by_severity(findings: list) -> dict:
     counts = {s: 0 for s in SEVERITIES}
     for f in findings:
@@ -213,9 +481,9 @@ def decide(state: str, counts: dict, block_on: str, prescan_enabled: bool) -> tu
     return 0, f"Not blocking: no {'+'.join(threshold)} findings in a completed scan.{note}"
 
 
-def render_comment(*, state, reason, manifest, report, counts, decision_text, tool_exit) -> str:
+def render_comment(*, state, reason, manifest, report, findings, hidden_before, counts,
+                   decision_text, tool_exit) -> str:
     stats = (report or {}).get("stats", {})
-    findings = (report or {}).get("findings", [])
     headline = {
         "complete": "Complete" if not findings else f"Complete - {len(findings)} finding(s)",
         "partial": "PARTIAL - this is not a clean result",
@@ -238,9 +506,20 @@ def render_comment(*, state, reason, manifest, report, counts, decision_text, to
         f"| Tools skipped | {safe('; '.join(stats.get('tools_skipped', [])) or 'none', 240)} |",
         f"| Result state | `{state}` |",
     ]
+    hidden_now = sum(1 for f in findings if f.get("hidden_by_new_comment"))
+    if hidden_now:
+        lines.append(f"| Hidden by comments or settings, in code this change touches (counted) | {hidden_now} |")
+    if hidden_before:
+        lines.append(f"| Hidden by comments or settings, on other lines (not counted) | {len(hidden_before)} |")
+    if stats.get("suppressed_findings"):
+        lines.append(f"| Suppressed by rules from the base revision | {int(stats['suppressed_findings'])} |")
     if tool_exit not in (None, ""):
         lines.append(f"| Scanner exit code | {safe(tool_exit, 10)} |")
     lines.append("")
+    if manifest.get("settings_edited"):
+        lines += ["**Check by hand:** this change edits scanner settings "
+                  f"({safe(', '.join(manifest['settings_edited']), 200)}). HermaGuard's suppression rules "
+                  "are read from the base revision. Other scanner settings can still affect results.", ""]
 
     not_scanned = []
     if manifest["over_cap"]:
@@ -265,8 +544,10 @@ def render_comment(*, state, reason, manifest, report, counts, decision_text, to
                 continue
             lines.append(f"### {sev} ({len(items)})")
             for f in items[:PER_SEVERITY_CAP]:
-                lines.append(f"- `{safe(f.get('file', '?'), 120)}:{safe(f.get('line', '?'), 10)}` - "
-                             f"**{safe(f.get('tool', '?'), 30)}** {safe(f.get('message', ''))}")
+                lines.append(f"- `{safe(repo_path(f.get('file', '?')), 120)}:{safe(f.get('line', '?'), 10)}` - "
+                             f"**{safe(f.get('tool', '?'), 30)}** {safe(f.get('message', ''))}"
+                             + (" _(hidden by a comment or setting, in code this change touches)_"
+                                if f.get("hidden_by_new_comment") else ""))
             if len(items) > PER_SEVERITY_CAP:
                 lines.append(f"- ...{len(items) - PER_SEVERITY_CAP} more {sev} finding(s) not shown (cap {PER_SEVERITY_CAP} per severity).")
             lines.append("")
@@ -308,10 +589,29 @@ def cmd_report(env) -> int:
     if block_note:
         reason = f"{reason}; {block_note}" if reason else block_note
 
-    findings = report["findings"] if report else []
+    findings = list(report["findings"]) if report else []
+    hidden_before: list = []
+    if report:
+        strict, strict_problem = load_report(work / "prescan_strict.json", scan_list)
+        if not strict_problem:
+            failed = (set(strict["stats"].get("tools_skipped", []))
+                      - set(report["stats"].get("tools_skipped", [])))
+            if failed:
+                strict_problem = "second pass skipped " + "; ".join(sorted(failed))
+        if strict_problem:
+            if state == "complete":
+                state = "partial"
+            note = f"could not check whether suppression comments hide findings: {strict_problem}"
+            reason = f"{reason}; {note}" if reason else note
+        else:
+            hidden_now, hidden_before = hidden_by_comments(report, strict, manifest.get("added_lines", {}),
+                                                           manifest.get("new_markers", {}))
+            replaced = {finding_key(f) for f in hidden_now}      # listed once, at the real severity
+            findings = [f for f in findings if finding_key(f) not in replaced] + hidden_now
     counts = count_by_severity(findings)
     code, decision_text = decide(state, counts, block_on, prescan_enabled)
     comment = render_comment(state=state, reason=reason, manifest=manifest, report=report,
+                             findings=findings, hidden_before=hidden_before,
                              counts=counts, decision_text=decision_text, tool_exit=tool_exit)
     (work / "comment.md").write_text(comment, encoding="utf-8")
     (work / "decision.json").write_text(json.dumps({

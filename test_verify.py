@@ -7,11 +7,14 @@ every test executes actual subprocesses and asserts on actual evidence.
 
 import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -279,6 +282,58 @@ class TestSandboxProcessLimit(unittest.TestCase):
             self.assertGreater(made, 0)     # a PoC may start processes...
             self.assertLess(made, 600)      # ...but cannot take the machine down
 
+    def test_poc_runs_when_the_kernel_counts_more_tasks_than_proc_lists(self):
+        # A desktop session can be charged for tasks that /proc does not list.
+        # A cap of "listed + headroom" is then already exceeded, so every PoC
+        # that starts a thread or process fails and reads as UNVERIFIED.
+        listed = V._user_task_count()
+        if listed is None:
+            self.skipTest("tasks cannot be counted on this platform")
+        saved = V._user_task_count
+        V._user_task_count = lambda: listed - 200
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                poc = _write(d, "poc.py",
+                    "import threading\n"
+                    "t = threading.Thread(target=lambda: None)\n"
+                    "t.start(); t.join()\n"
+                    "print('THREAD-RAN')\n")
+                ev = V.run_poc(poc, None, expect_output="THREAD-RAN")
+            self.assertEqual(ev["verdict"], "VERIFIED", ev)
+            self.assertIsNotNone(ev["sandbox"]["rlimits"]["nproc"], "a cap must still apply")
+        finally:
+            V._user_task_count = saved
+
+    def test_poc_survives_the_account_getting_busier_before_it_starts(self):
+        # Seen on a desktop: the task count rose by 200 within 0.2 seconds.
+        if V._user_task_count() is None:
+            self.skipTest("tasks cannot be counted on this platform")
+        stop, extra, real = threading.Event(), [], V._can_start_a_process
+
+        def then_get_busy(cap):
+            started = real(cap)
+            if started and not extra:
+                extra.extend(threading.Thread(target=stop.wait, daemon=True) for _ in range(150))
+                for thread in extra:
+                    thread.start()
+            return started
+
+        V._can_start_a_process = then_get_busy
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                poc = _write(d, "poc.py",
+                    "import threading\n"
+                    "t = threading.Thread(target=lambda: None)\n"
+                    "t.start(); t.join()\n"
+                    "print('THREAD-RAN')\n")
+                ev = V.run_poc(poc, None, expect_output="THREAD-RAN")
+            self.assertEqual(ev["verdict"], "VERIFIED", ev)
+        finally:
+            V._can_start_a_process = real
+            stop.set()
+            for thread in extra:
+                thread.join()
+
     def test_evidence_reports_the_limit_actually_applied(self):
         with tempfile.TemporaryDirectory() as d:
             poc = _write(d, "poc.py", "print('hello')\n")
@@ -351,6 +406,358 @@ class TestPolicyEnforcement(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             self.assertIn("HG-PARTIAL-WRITE", r.stdout)
             self.assertIn("HG-1", r.stdout)
+
+
+class TestTargetMustRun(unittest.TestCase):
+    """A verdict says something about the code only if the code ran."""
+
+    APP = ("def safe():\n"
+           "    return 1\n"
+           "\n"
+           "def get_email(row):\n"
+           "    return row[0]\n")
+
+    def run_poc(self, poc_text, target_text=None, name="app.py", **kwargs):
+        with tempfile.TemporaryDirectory() as d:
+            target = _write(d, name, self.APP if target_text is None else target_text)
+            poc = _write(d, "poc.py", poc_text)
+            control = kwargs.pop("control", None)
+            if control is not None:
+                kwargs["control_path"] = _write(d, "control_copy", control)
+            return V.run_poc(poc, target, **kwargs)
+
+    def test_invented_error_is_not_verified(self):
+        ev = self.run_poc("raise TypeError('invented')\n", expect_output="TypeError", expect_fail=True)
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+        self.assertEqual(ev["target_exercised"], "no")
+
+    def test_importing_the_file_is_not_running_the_cited_function(self):
+        ev = self.run_poc("import app\napp.safe()\nraise TypeError('invented')\n",
+                          expect_output="TypeError", line=5)
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    def test_running_the_cited_function_is_verified(self):
+        ev = self.run_poc("import app\napp.get_email(None)\n", expect_output="TypeError", line=5)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "executed"), ev)
+
+    def test_cited_function_run_on_another_thread_counts(self):
+        ev = self.run_poc("import threading, app\n"
+                          "t = threading.Thread(target=lambda: app.get_email(None))\n"
+                          "t.start(); t.join()\n", expect_output="TypeError", line=4)
+        self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
+    def test_a_process_that_never_started_does_not_count(self):
+        # app.py is not executable, so the launch itself fails
+        ev = self.run_poc("import subprocess\nsubprocess.run(['./app.py'])\n", expect_fail=True)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("UNVERIFIED", "no"), ev)
+
+    def test_a_process_that_only_reads_the_target_does_not_count(self):
+        launches = ("['cat', 'app.py']", "['grep', 'row', 'app.py']", "['/bin/sh', '-c', 'cat app.py']",
+                    "'cat app.py', shell=True", "[sys.executable, '-m', 'py_compile', 'app.py']",
+                    "[sys.executable, '-c', 'print(1)', 'app.py']", "['/bin/sh', '-n', 'app.py']",
+                    "[sys.executable, 'other.py', 'app.py']", "['cat', 'myapp.py']")
+        for launch in launches:
+            with self.subTest(launch=launch):
+                ev = self.run_poc("import subprocess, sys\n"
+                                  "open('other.py', 'w').write('x = 1'); open('myapp.py', 'w').write('x = 1')\n"
+                                  f"subprocess.run({launch}, capture_output=True)\nprint('TypeError')\n",
+                                  expect_output="TypeError", line=5)
+                self.assertEqual((ev["verdict"], ev["target_exercised"]), ("UNVERIFIED", "no"), ev)
+
+    def test_ways_of_running_the_target_count(self):
+        launches = ("[sys.executable, 'app.py']", "[sys.executable, '-u', '-W', 'ignore', './app.py', 'arg']",
+                    "[sys.executable, '-m', 'app']", "['/usr/bin/env', 'A=1', sys.executable, 'app.py']",
+                    "f'cd . && {sys.executable} app.py | cat', shell=True",
+                    "['/bin/sh', '-c', f'{sys.executable} app.py']", "[sys.executable, '-c', 'import app']",
+                    "[sys.executable, 'app.py'], env={'A': '1'}")
+        for launch in launches:
+            with self.subTest(launch=launch):
+                ev = self.run_poc("import subprocess, sys\n"
+                                  f"r = subprocess.run({launch}, capture_output=True, text=True)\nprint(r.stdout, r.stderr)\n",
+                                  target_text="print('BUG')\n", expect_output="BUG")
+                self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "executed"), ev)
+
+    def test_every_multiprocessing_start_method_is_seen(self):
+        import multiprocessing
+        for method in multiprocessing.get_all_start_methods():
+            with self.subTest(method=method):
+                ev = self.run_poc("import multiprocessing, app\n"
+                                  f"c = multiprocessing.get_context('{method}')\n"
+                                  "p = c.Process(target=app.shout); p.start(); p.join()\n",
+                                  target_text="def shout():\n    print('BUG', flush=True)\n", expect_output="BUG", line=2)
+                self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "executed"), ev)
+
+    def test_starting_a_file_that_is_not_the_target_proves_nothing(self):
+        # src/app.py does not exist in the sandbox: Python fails to open it
+        launch = "import subprocess, sys\nr = subprocess.run([sys.executable, 'src/app.py'], capture_output=True)\n"
+        ev = self.run_poc(launch + "r.check_returncode()\n", expect_fail=True)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("UNVERIFIED", "no"), ev)
+        ev = self.run_poc(launch + "print(b'TypeError' in r.stderr)\n", expect_output="TypeError")
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    def test_running_the_file_without_the_cited_function_proves_nothing(self):
+        ev = self.run_poc("import subprocess, sys\nsubprocess.run([sys.executable, 'app.py'])\nprint('TypeError')\n",
+                          expect_output="TypeError", line=5)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("UNVERIFIED", "no"), ev)
+
+    @unittest.skipUnless(os.path.exists("/bin/sh"), "needs /bin/sh")
+    def test_a_launch_alone_neither_verifies_nor_refutes(self):
+        run = "import subprocess\nr = subprocess.run(['/bin/sh', 't.sh'], capture_output=True, text=True)\n"
+        for text, tail, expected in (("exit 3\n", "r.check_returncode()\n", {"expect_fail": True}),
+                                     ("exit 3\n", "r.check_returncode()\n", {}),
+                                     ("true\n", "print('fine')\n", {"expect_output": "BUG"}),
+                                     ("true\n", "", {"expect_fail": True})):
+            with self.subTest(text=text, expected=expected):
+                ev = self.run_poc(run + tail, target_text=text, name="t.sh", **expected)
+                self.assertEqual((ev["verdict"], ev["target_exercised"]), ("UNVERIFIED", "subprocess"), ev)
+
+    @unittest.skipUnless(os.path.exists("/bin/sh"), "needs /bin/sh")
+    def test_which_shell_commands_start_the_target(self):
+        for command, started in (("sh t.sh", True), ("sh -e ./t.sh arg", True), (". ./t.sh", True),
+                                 ("true\nsh t.sh", True), ("true; sh t.sh | cat", True), ("sh t.sh > out.txt", True),
+                                 ("wc -l < t.sh", False), ("sh -n t.sh", False), ("sh -en t.sh", False),
+                                 ("perl -wc t.sh", False), ("ruby -wc t.sh", False), ("false && sh t.sh", False),
+                                 ("true || sh t.sh", False), ("sh other/t.sh", False), ("cat t.sh; true", False)):
+            with self.subTest(command=command):
+                ev = self.run_poc(f"import subprocess\nsubprocess.run({command!r}, shell=True)\nprint('BUG')\n",
+                                  target_text="true\n", name="t.sh", expect_output="BUG")
+                self.assertEqual(ev["target_exercised"], "subprocess" if started else "no", ev)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_node_is_not_killed_by_the_sandbox(self):
+        node = os.path.realpath(shutil.which("node"))
+        ev = self.run_poc(f"import subprocess\nprint(subprocess.run([{node!r}, 'a.js'], capture_output=True, text=True))\n",
+                          target_text="console.log('BU' + 'G')\n", name="a.js", expect_output="BUG")
+        self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
+    def test_signal_after_a_long_log_is_seen(self):
+        ev = self.run_poc("import app\nfor i in range(3000): print('attempt', i)\napp.safe()\nprint('BUG')\nprint('x' * 9000)\n",
+                          expect_output="BUG", line=2)
+        self.assertEqual(ev["verdict"], "VERIFIED", ev)
+        self.assertLess(len(ev["stdout"]), 6000)
+
+    def test_a_comment_between_methods_does_not_make_an_import_enough(self):
+        app = "class Account:\n    balance = 0\n\n    # withdraw has a race\n    def withdraw(self, n):\n        self.balance -= n\n"
+        ev = self.run_poc("import app\nprint('fine')\n", target_text=app, expect_output="OVERDRAFT", line=4)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("UNVERIFIED", "no"), ev)
+
+    AVERAGE = ("def average(items):\n    if not items:\n        return 0\n    total = sum(items)\n"
+               "    return total / (len(items) - 1)\n")
+
+    def test_refuted_needs_the_cited_line_to_run_without_an_error(self):
+        quiet = "import subprocess, sys\nsubprocess.run([sys.executable, '-c', 'import app; app.average([1])'], capture_output=True)\n"
+        for label, poc, verdict in (
+                ("returns before the line", "import app\napp.average([])\n", "UNVERIFIED"),
+                ("fails before the line", "import app\ntry:\n    app.average('ab')\nexcept TypeError:\n    pass\n", "UNVERIFIED"),
+                ("hides the very error", "import app\ntry:\n    app.average([1])\nexcept Exception:\n    pass\n", "UNVERIFIED"),
+                ("ignores a child's failure", quiet, "UNVERIFIED"),
+                ("error after a clean call", "import app\napp.average([1, 2])\ntry:\n    app.average([1])\nexcept Exception:\n    pass\n", "UNVERIFIED"),
+                ("runs the line cleanly", "import app\napp.average([1, 2, 3])\n", "REFUTED")):
+            with self.subTest(label):
+                ev = self.run_poc(poc, target_text=self.AVERAGE, expect_fail=True, expect_output="ZeroDivisionError", line=5)
+                self.assertEqual(ev["verdict"], verdict, ev)
+
+    def test_errors_handled_inside_the_function_can_still_be_refuted(self):
+        app = ("def parse(text):\n    try:\n        return int(text)\n    except ValueError:\n        return None\n"
+               "def each(items):\n    for item in iter(items):\n        yield item\n"
+               "def tidy(text):\n    try:\n        int(text)\n    except ValueError:\n        pass\n    finally:\n        text = ''\n")
+        for call, line in (("app.parse('x')", 3), ("list(app.each([1, 2]))", 8), ("app.tidy('x')", 11)):
+            with self.subTest(call):
+                ev = self.run_poc(f"import app\n{call}\n", target_text=app, expect_fail=True, line=line)
+                self.assertEqual(ev["verdict"], "REFUTED", ev)
+
+    def test_error_passing_through_a_finally_is_not_refuted(self):
+        app = "def f(x):\n    try:\n        return 1 / x\n    finally:\n        x = None\n"
+        ev = self.run_poc("import app\ntry:\n    app.f(0)\nexcept ZeroDivisionError:\n    pass\n", target_text=app,
+                          expect_fail=True, line=3)
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    def test_async_code_and_delegating_generators_run_normally(self):
+        app = ("import asyncio\nasync def inner():\n    await asyncio.sleep(0)\n    return 42\n"
+               "async def outer():\n    return await inner()\n"
+               "def part():\n    yield 1\n    return 2\ndef whole():\n    x = yield from part()\n    return x\n")
+        for poc, line in (("import app, asyncio\nassert asyncio.run(app.outer()) == 42\n", 6),
+                          ("import app\nassert list(app.whole()) == [1]\n", 11)):
+            with self.subTest(line=line):
+                ev = self.run_poc(poc, target_text=app, expect_fail=True, line=line)
+                self.assertEqual((ev["verdict"], ev["exit_code"]), ("REFUTED", 0), ev)
+
+    def test_a_failure_in_the_watcher_is_never_evidence(self):
+        broken = V._WATCH.replace("        def follow(frame, event, arg):\n",
+                                  "        def follow(frame, event, arg):\n            raise RuntimeError('watcher bug')\n")
+        self.assertNotEqual(broken, V._WATCH)
+        with mock.patch.object(V, "_WATCH", broken):
+            ev = self.run_poc("import app\napp.safe()\n", expect_fail=True, line=2)
+            invented = self.run_poc("import app\napp.safe()\nraise TypeError('invented')\n", expect_output="TypeError", line=5)
+        self.assertEqual((ev["verdict"], ev["exit_code"]), ("UNVERIFIED", 0), ev)
+        self.assertEqual((invented["verdict"], invented["target_exercised"]), ("UNVERIFIED", "no"), invented)
+
+    def test_running_out_of_items_is_an_error_too(self):
+        app = ("def first(items):\n    return next(iter(items))\n"
+               "class Items:\n    def __iter__(self):\n        return self\n    def __next__(self):\n        raise StopIteration\n")
+        hidden = "import app\ntry:\n    app.first([])\nexcept StopIteration:\n    pass\n"
+        for label, poc, line, verdict in (("escapes the function", hidden, 2, "UNVERIFIED"),
+                                          ("how an iterator ends", "import app\nlist(app.Items())\n", 7, "REFUTED")):
+            with self.subTest(label):
+                ev = self.run_poc(poc, target_text=app, expect_fail=True, line=line)
+                self.assertEqual(ev["verdict"], verdict, ev)
+
+    def test_control_that_breaks_for_another_reason_proves_nothing(self):
+        app = "def limit(cfg):\n    return cfg['limit']\n"
+        poc = "import app\ntry:\n    app.limit({})\nexcept Exception as e:\n    print(type(e).__name__)\n"
+        for label, control, verdict in (
+                ("typo in the fix", "def limit(cfg):\n    return cgf.get('limit')\n", "UNVERIFIED"),
+                ("typo re-raised", "def limit(cfg):\n    try:\n        return cgf.get('limit')\n    except NameError:\n        raise\n", "UNVERIFIED"),
+                ("returns a default", "def limit(cfg):\n    return cfg.get('limit')\n", "VERIFIED"),
+                ("rejects bad input", "def limit(cfg):\n    if 'limit' not in cfg:\n        raise ValueError('no limit')\n    return cfg['limit']\n", "VERIFIED")):
+            with self.subTest(label):
+                ev = self.run_poc(poc, target_text=app, expect_output="KeyError", line=2, control=control)
+                self.assertEqual(ev["verdict"], verdict, ev)
+
+    def test_python_script_without_an_extension(self):
+        run = "import subprocess, sys\nr = subprocess.run([sys.executable, 'deploy'], capture_output=True, text=True)\nprint(r.stderr)\n"
+        for text, seen in (("#!/usr/bin/env python3\nraise ZeroDivisionError('boom')\n", "executed"),
+                           ("raise ZeroDivisionError('boom')\n", "subprocess")):
+            with self.subTest(text=text):
+                ev = self.run_poc(run, target_text=text, name="deploy", expect_output="ZeroDivisionError")
+                self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", seen), ev)
+
+    def test_faking_file_access_does_not_break_the_check(self):
+        app = "import os\ndef save(fd):\n    os.write(fd, b'x')\n    return True\n"
+        poc = ("import app\nfrom unittest import mock\n"
+               "with mock.patch('os.write', side_effect=OSError('disk full')), mock.patch('os.open', side_effect=OSError('x')):\n"
+               "    app.save(1)\n")
+        ev = self.run_poc(poc, target_text=app, expect_output="disk full", line=3)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "executed"), ev)
+
+    def test_watching_a_busy_function_stays_fast(self):
+        ev = self.run_poc("import app\nfor i in range(200000): app.step(i)\n", target_text="def step(n):\n    n += 1\n    return n\n",
+                          expect_fail=True, line=2)
+        self.assertEqual(ev["verdict"], "REFUTED", ev)
+
+    def test_control_for_a_fault_in_module_level_code(self):
+        app = "import json\nLIMIT = json.loads('{}')['limit']\n\ndef unused():\n    return LIMIT\n"
+        ev = self.run_poc("import app\n", target_text=app, expect_output="KeyError", line=2,
+                          control=app.replace("['limit']", ".get('limit')"))
+        self.assertEqual((ev["verdict"], ev["control_verdict"]), ("VERIFIED", "REFUTED"), ev)
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_compiling_is_not_running_but_the_built_program_is(self):
+        build = ("import subprocess\nsubprocess.run(['cc', 't.c', '-o', 'prog'], check=True, "
+                 "env={'PATH': '/usr/bin:/bin'})\n")
+        source = '#include <stdio.h>\nint main(void) { puts("BUG"); return 0; }\n'
+        ev = self.run_poc(build + "print('BUG')\n", target_text=source, name="t.c", expect_output="BUG")
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+        ev = self.run_poc(build + "print(subprocess.run(['./prog'], capture_output=True, text=True).stdout)\n",
+                          target_text=source, name="t.c", expect_output="BUG")
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "subprocess"), ev)
+
+    def test_crash_in_a_thread_is_not_called_a_false_positive(self):
+        app = ("import threading\n"
+               "def work():\n    raise OSError('disk')\n"
+               "def start():\n    t = threading.Thread(target=work); t.start(); t.join()\n")
+        for expected in ({}, {"expect_output": "something else"}):
+            with self.subTest(expected=expected):
+                ev = self.run_poc("import app\napp.start()\n", target_text=app, expect_fail=True, **expected)
+                self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+                self.assertIn("traceback", ev["signal"])
+
+    def test_os_system_counts_only_when_it_runs_the_target(self):
+        for command, verdict in (("{sys.executable} app.py", "VERIFIED"), ("cat app.py", "UNVERIFIED"),
+                                 ("./no-such-dir/app.py", "UNVERIFIED")):
+            with self.subTest(command=command):
+                ev = self.run_poc(f"import os, sys\nos.system(f'{command}')\nprint('BUG')\n",
+                                  target_text="print('BUG')\n", expect_output="BUG")
+                self.assertEqual(ev["verdict"], verdict, ev)
+
+    def test_a_poc_reusing_module_names_does_not_blind_the_check(self):
+        ev = self.run_poc("import app\nos = sys = threading = None\napp.get_email(None)\n",
+                          expect_output="TypeError", line=5)
+        self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
+    def test_cited_line_sent_as_text_is_still_honoured(self):
+        ev = self.run_poc("import app\napp.safe()\nraise TypeError('invented')\n",
+                          expect_output="TypeError", line="5")
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    def test_a_poc_that_never_touches_the_code_refutes_nothing(self):
+        ev = self.run_poc("print('all fine')\n", expect_fail=True)
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    def test_target_run_as_its_own_process_counts(self):
+        ev = self.run_poc("import subprocess, sys\n"
+                          "sys.exit(subprocess.run([sys.executable, 'app.py']).returncode)\n",
+                          target_text="raise SystemExit('boom')\n", expect_output="boom", expect_fail=True)
+        self.assertEqual((ev["verdict"], ev["target_exercised"]), ("VERIFIED", "executed"), ev)
+
+    @unittest.skipUnless(os.path.exists("/bin/sh"), "needs /bin/sh")
+    def test_reading_a_non_python_target_is_not_running_it(self):
+        ev = self.run_poc("print('BUG' if 'rm' in open('t.sh').read() else 'ok')\n",
+                          target_text="echo BUG; rm -f nothing\n", name="t.sh", expect_output="BUG")
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    @unittest.skipUnless(os.path.exists("/bin/sh"), "needs /bin/sh")
+    def test_running_a_non_python_target_counts(self):
+        ev = self.run_poc("import subprocess\n"
+                          "print(subprocess.run(['/bin/sh', 't.sh'], capture_output=True, text=True).stdout)\n",
+                          target_text="echo BUG\n", name="t.sh", expect_output="BUG")
+        self.assertEqual(ev["verdict"], "VERIFIED", ev)
+
+    def test_signal_that_also_appears_on_the_control_is_not_verified(self):
+        poc = "import app\napp.get_email([1])\nraise TypeError('always')\n"
+        ev = self.run_poc(poc, expect_output="TypeError", control=self.APP)
+        self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+        self.assertEqual(ev["control_verdict"], "VERIFIED")
+
+    def test_signal_absent_on_the_control_stays_verified(self):
+        fixed = self.APP.replace("return row[0]", "return row[0] if row else ''")
+        ev = self.run_poc("import app\napp.get_email(None)\n", expect_output="TypeError", control=fixed)
+        self.assertEqual((ev["verdict"], ev["control_verdict"]), ("VERIFIED", "REFUTED"), ev)
+
+    def test_gate_rejects_a_record_that_does_not_show_the_code_ran(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = _write(d, "app.py", self.APP)
+            poc = _write(d, "poc.py", "raise TypeError('invented')\n")
+            finding = {"id": "HG-9", "classes": ["CWE-362"], "file": "app.py"}
+            old_style = {"verdict": "VERIFIED", "signal": "output matched /TypeError/", "exit_code": 1}
+            record = V.build_record(finding, old_style, poc_path=poc, target_path="app.py",
+                                    revision="r1", expect_output="TypeError")
+            (Path(d) / "rec.json").write_text(json.dumps(record))
+            report = {"report_version": 2, "revision": "r1", "findings": [dict(
+                finding, verification={"verdict": "VERIFIED", "record": "rec.json",
+                                       "record_sha256": record["record_sha256"]})]}
+            result = V.check_report_policy(report, evidence_dir=d)
+        self.assertFalse(result["ok"], result)
+        self.assertIn("target code ran", result["violations"][0]["detail"])
+
+
+class TestFindingsCannotSkipTheGate(unittest.TestCase):
+    """A finding is only checked by class, so a missing class must not be a way out."""
+
+    def check(self, *findings, **report):
+        body = {"report_version": 2, "revision": "r1", "findings": list(findings)}
+        body.update(report)
+        return V.check_report_policy(body)
+
+    def test_finding_without_a_usable_class_fails(self):
+        for classes in (None, [], "CWE-362", ["race"], [""], [362], ["CWE-79", "race"]):
+            with self.subTest(classes=classes):
+                r = self.check({"id": "HG-1", "severity": "HIGH", "classes": classes})
+                self.assertFalse(r["ok"], r)
+                self.assertEqual(r["violations"][0]["status"], "unclassified")
+
+    def test_finding_with_a_class_outside_the_hard_ones_passes(self):
+        for name in ("CWE-79", "HG-STATE", "CWE-1333"):
+            with self.subTest(name=name):
+                self.assertTrue(self.check({"id": "HG-1", "classes": [name]})["ok"])
+
+    def test_malformed_findings_fail(self):
+        self.assertFalse(self.check("not an object")["ok"])
+        self.assertFalse(self.check(findings=None)["ok"])
+        self.assertFalse(self.check(findings={"HG-1": {}})["ok"])
+
+    def test_no_findings_is_still_a_valid_report(self):
+        self.assertTrue(self.check()["ok"])
 
 
 if __name__ == "__main__":

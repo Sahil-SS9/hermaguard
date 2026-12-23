@@ -1,0 +1,416 @@
+{
+  "version": 1,
+  "source": "Pull requests by Sahil-SS9 to GottZ/ctx; defects are those the maintainer fixed before merging.",
+  "cases": [
+    {
+      "id": "title-floor",
+      "repo": "https://github.com/GottZ/ctx",
+      "pull": 607,
+      "base": "a5a03cc4b079a9036f6138891613b43326ef8baf",
+      "head": "a8101fb35a8234c31af9f898028f1b23e417c304",
+      "fixed": "7598cf423b093771fd1eb4f5f952d384dfc7fd29",
+      "defects": [
+        {
+          "id": "unspaced-scripts",
+          "severity": "MEDIUM",
+          "in_diff": true,
+          "note": "The containment guard needs a word boundary, so it never holds in scripts written without spaces, or for compounds.",
+          "locations": [
+            {
+              "file": "go/internal/handler/query_title_floor.go",
+              "symbols": [
+                "containsOnTokenBoundary",
+                "isTokenRune",
+                "titleNamed"
+              ],
+              "region": [
+                150,
+                170
+              ]
+            }
+          ],
+          "mechanism": [
+            [
+              "cjk",
+              "chinese",
+              "japanese",
+              "thai",
+              "unspaced",
+              "without space",
+              "no space",
+              "non-latin",
+              "compound",
+              "inflect",
+              "plural",
+              "letter"
+            ]
+          ]
+        },
+        {
+          "id": "twins-behind-phrase",
+          "severity": "MEDIUM",
+          "in_diff": true,
+          "note": "Two titles equal to the typed rest should name nothing; the unquoted twin is chosen instead.",
+          "locations": [
+            {
+              "file": "go/internal/handler/query_title_floor.go",
+              "symbols": [
+                "phraseNamed"
+              ],
+              "region": [
+                188,
+                235
+              ]
+            }
+          ],
+          "mechanism": [
+            [
+              "twin",
+              "two titles",
+              "more than one",
+              "multiple",
+              "both",
+              "several",
+              "ambig",
+              "duplicate"
+            ],
+            [
+              "title",
+              "candidate",
+              "exact",
+              "typed",
+              "bare",
+              "unquoted",
+              "mark"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tag-cap",
+      "repo": "https://github.com/GottZ/ctx",
+      "pull": 608,
+      "base": "a5a03cc4b079a9036f6138891613b43326ef8baf",
+      "head": "46df84ac81468a6a09d31e0f82813a43d6f28358",
+      "fixed": "64292aecc734be325e1ceb5bf293667e761b62ac",
+      "defects": [
+        {
+          "id": "store-writes-uncapped",
+          "severity": "MEDIUM",
+          "in_diff": false,
+          "note": "The cap is checked in some handlers only; a card staged earlier, and other store writes, still reach the index and fail with a 500.",
+          "locations": [
+            {
+              "file": "go/internal/store/blocks.go",
+              "symbols": [
+                "prepareUpsert",
+                "UpsertBlock"
+              ],
+              "region": [
+                953,
+                1074
+              ]
+            },
+            {
+              "file": "go/internal/handler/confirm_core.go",
+              "symbols": [
+                "executeConfirmedStore",
+                "executeConfirmedBlobOp"
+              ]
+            },
+            {
+              "file": "go/internal/store/upsert_batch.go",
+              "symbols": [
+                "prepareBatch"
+              ],
+              "region": [
+                301,
+                321
+              ]
+            }
+          ],
+          "mechanism": [
+            [
+              "cap",
+              "2000",
+              "over-long",
+              "oversize",
+              "too long",
+              "too large",
+              "maxtagbytes",
+              "limit"
+            ],
+            [
+              "staged",
+              "confirm",
+              "card",
+              "batch",
+              "store layer",
+              "write path",
+              "500",
+              "bypass",
+              "not enforced",
+              "unchecked",
+              "missing"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "forge-values",
+      "repo": "https://github.com/GottZ/ctx",
+      "pull": 610,
+      "base": "a5a03cc4b079a9036f6138891613b43326ef8baf",
+      "head": "fe194a71c9586a97d779b02a14149265471d8c7c",
+      "fixed": "30fd6359bcc29cad6e9b7034d8242b7167f40769",
+      "defects": [
+        {
+          "id": "unchecked-owner-repo-scheme",
+          "severity": "HIGH",
+          "in_diff": true,
+          "note": "The sync run sends the token with an unvalidated owner or repo (another path on the forge) or over plain http.",
+          "locations": [
+            {
+              "file": "go/internal/forge/sync.go",
+              "symbols": [
+                "repoRefFromForge"
+              ],
+              "region": [
+                1072,
+                1098
+              ]
+            }
+          ],
+          "mechanism": [
+            [
+              "owner",
+              "repo",
+              "http:",
+              "http ",
+              "cleartext",
+              "clear text",
+              "plaintext",
+              "plain text",
+              "scheme",
+              "api_base"
+            ],
+            [
+              "travers",
+              "another path",
+              "other path",
+              "inject",
+              "dot segment",
+              "clear",
+              "plaintext",
+              "plain text",
+              "token",
+              "ssrf",
+              "unvalidated",
+              "not validated",
+              "not checked"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tenant-offboarding",
+      "repo": "https://github.com/GottZ/ctx",
+      "pull": 611,
+      "base": "a5a03cc4b079a9036f6138891613b43326ef8baf",
+      "head": "ec7b6fea0823ff82bd97580cb0bb6fee3a4acd57",
+      "fixed": "d25f2770a30adeadf39cd63a16206c6ed908fc74",
+      "defects": [
+        {
+          "id": "key-mint",
+          "severity": "MEDIUM",
+          "in_diff": false,
+          "note": "A key can still be minted for a tenant whose delete has begun.",
+          "locations": [
+            {
+              "file": "go/internal/store/api_keys.go",
+              "symbols": [
+                "MintKeyWithQuota"
+              ],
+              "region": [
+                265,
+                309
+              ]
+            },
+            {
+              "file": "go/internal/handler/context_manage.go",
+              "symbols": [
+                "handleApiKeyCreate"
+              ]
+            }
+          ],
+          "mechanism": [
+            [
+              "offboard",
+              "delet"
+            ],
+            [
+              "key",
+              "mint"
+            ]
+          ]
+        },
+        {
+          "id": "model-consumer",
+          "severity": "MEDIUM",
+          "in_diff": false,
+          "note": "A model consumer can still be created or reactivated for such a tenant.",
+          "locations": [
+            {
+              "file": "go/internal/store/model_keys.go",
+              "symbols": [
+                "lockTenantRow",
+                "CreateModelConsumer"
+              ],
+              "region": [
+                384,
+                395
+              ]
+            },
+            {
+              "file": "go/internal/handler/model_consumers.go",
+              "symbols": [
+                "writeConsumerStoreError"
+              ]
+            }
+          ],
+          "mechanism": [
+            [
+              "offboard",
+              "delet"
+            ],
+            [
+              "consumer",
+              "model"
+            ]
+          ]
+        },
+        {
+          "id": "provision-rerun",
+          "severity": "MEDIUM",
+          "in_diff": false,
+          "note": "A provision re-run still writes to such a tenant.",
+          "locations": [
+            {
+              "file": "go/internal/store/provision.go",
+              "symbols": [
+                "ProvisionProject"
+              ],
+              "region": [
+                88,
+                220
+              ]
+            },
+            {
+              "file": "go/internal/handler/project_provision.go",
+              "symbols": [
+                "writeProvisionError"
+              ]
+            }
+          ],
+          "mechanism": [
+            [
+              "offboard",
+              "delet"
+            ],
+            [
+              "provision",
+              "re-run",
+              "rerun",
+              "re-provision",
+              "slug"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "host-connection",
+      "repo": "https://github.com/GottZ/ctx",
+      "pull": 613,
+      "base": "a5a03cc4b079a9036f6138891613b43326ef8baf",
+      "head": "5e1da93b3d93756983e1013f1beed74fda670372",
+      "fixed": "7353b6dc6fd9432643f9cce75a70797ac3479200",
+      "defects": [
+        {
+          "id": "acting-thread-import",
+          "severity": "MEDIUM",
+          "in_diff": false,
+          "note": "A second import of the moved kind: on the newer host a bounded call no longer acts for the calling thread.",
+          "locations": [
+            {
+              "file": "integrations/hermes/plugin/ctx_checkpoint/memory/mcp_client.py",
+              "symbols": [
+                "_interrupt_acting_for"
+              ],
+              "region": [
+                324,
+                332
+              ]
+            }
+          ],
+          "mechanism": [
+            [
+              "acting_for",
+              "tools.interrupt",
+              "tools.context",
+              "interrupt"
+            ],
+            [
+              "0.23",
+              "1.0",
+              "none",
+              "moved",
+              "import",
+              "thread",
+              "tid",
+              "relocat"
+            ]
+          ]
+        },
+        {
+          "id": "suite-skips-everywhere",
+          "severity": "LOW",
+          "in_diff": true,
+          "note": "The suite skips on the very host version the change is for, so it runs nowhere.",
+          "locations": [
+            {
+              "file": "integrations/hermes/plugin/ctx_checkpoint/tests/test_host_call_mcp.py",
+              "symbols": [
+                "_OLD_HERMES_MCP",
+                "pytestmark"
+              ],
+              "region": [
+                112,
+                125
+              ]
+            }
+          ],
+          "mechanism": [
+            [
+              "skip"
+            ],
+            [
+              "0.23",
+              "every",
+              "all test",
+              "whole",
+              "never",
+              "nowhere",
+              "version",
+              "suite",
+              "module"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

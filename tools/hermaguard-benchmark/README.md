@@ -18,6 +18,10 @@ harness produces a `--json` report per bug; this scores it against ground truth.
 - `results/<id>.json` — a harness's review output for that case. The committed ones are
   a **reference run**, see below, pinned to scorer 1 by `results/MANIFEST.json`.
 
+- `real/` — real pull requests with defects a maintainer fixed, fetched at run
+  time and scored by their own tool. Start there to compare review methods:
+  the fixtures above are too easy to separate them. See `real/README.md`.
+
 ## Run
 
 ```bash

@@ -40,7 +40,8 @@ runs:
         # Best effort, but never silent: the scanner also reports which tools were missing.
         python3 -m pip install bandit ruff semgrep >/dev/null 2>&1 \
           || echo "::warning::could not install bandit/ruff/semgrep; the scan will be partial"
-        npm install -g eslint >/dev/null 2>&1 \
+        # Major versions are pinned: a new one can stop loading the config or the parser.
+        npm install -g eslint@10 @typescript-eslint/parser@8 typescript@5 >/dev/null 2>&1 \
           || echo "::warning::could not install eslint; JS/TS files will not be examined by it"
 
     - name: Select changed files
@@ -65,12 +66,26 @@ runs:
         # A scanner failure is recorded and reported, not hidden: the report step
         # turns a missing or invalid report into the `unavailable` state.
         set +e
-        python3 "$GITHUB_ACTION_PATH/../../tools/hermaguard-prescan/hermaguard-prescan.py" \
-          --files-from "$RUNNER_TEMP/hermaguard/files.list" \
-          --output "$RUNNER_TEMP/hermaguard/prescan.json" \
+        # Suppression rules come from the base revision (written by `select`);
+        # without that file no rules apply, whatever the checkout contains.
+        scan() {
+          python3 "$GITHUB_ACTION_PATH/../../tools/hermaguard-prescan/hermaguard-prescan.py" \
+            --files-from "$RUNNER_TEMP/hermaguard/files.list" \
+            --rules "$RUNNER_TEMP/hermaguard/rules.yaml" "$@"
+        }
+        scan --output "$RUNNER_TEMP/hermaguard/prescan.json" \
           >"$RUNNER_TEMP/hermaguard/scan.log" 2>&1
         echo "$?" >"$RUNNER_TEMP/hermaguard/scan_exit"
         cat "$RUNNER_TEMP/hermaguard/scan.log"
+        # Second pass without inline suppressions, so a comment added by the
+        # change cannot silently remove a finding. When the change edits ruff
+        # settings, this pass ignores them too.
+        strict=(--ignore-inline-suppressions)
+        if [ -f "$RUNNER_TEMP/hermaguard/ruff_settings_changed" ]; then
+          strict+=(--ignore-repo-settings)
+        fi
+        scan "${strict[@]}" --output "$RUNNER_TEMP/hermaguard/prescan_strict.json" \
+          >"$RUNNER_TEMP/hermaguard/scan_strict.log" 2>&1
         exit 0
 
     - name: Summarise result and decide

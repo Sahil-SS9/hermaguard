@@ -8,10 +8,12 @@ Linters are stubs placed first on PATH, so results are deterministic.
 Hosted GitHub Actions is NOT exercised here: outputs, the step summary and the
 PR comment body are collected locally.
 """
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,6 +28,70 @@ BANDIT_STUB = ('#!/bin/sh\nif [ -n "$HG_STUB_BANDIT_JSON" ]; then cat "$HG_STUB_
                'else echo \'{"results": []}\'; fi\nexit 0\n')
 
 SCANNER_MODES = ("real", "absent", "no_report", "garbage", "fixed")
+
+# bandit stand-in that behaves like bandit about `# nosec`: a line with
+# os.system( is reported unless it carries the marker and the caller did not
+# pass --ignore-nosec.
+NOSEC_BANDIT_STUB = """#!/usr/bin/env python3
+import json, sys
+strict = "--ignore-nosec" in sys.argv
+files = [a for a in sys.argv[1:] if a.endswith(".py")]
+results = []
+for name in files:
+    for number, line in enumerate(open(name), 1):
+        if "os.system(" in line and (strict or "# nosec" not in line):
+            results.append({"test_id": "B605", "issue_severity": "HIGH", "filename": "./" + name,
+                            "line_number": number, "issue_text": "shell injection"})
+print(json.dumps({"results": results}))
+"""
+
+
+# bandit stand-in for calls spread over several lines: reports the first line and
+# the range, and is silenced by a marker on any line of the call, as bandit is.
+MULTILINE_BANDIT_STUB = """#!/usr/bin/env python3
+import ast, json, sys
+strict = "--ignore-nosec" in sys.argv
+results = []
+for name in [a for a in sys.argv[1:] if a.endswith(".py")]:
+    text = open(name).read()
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "system":
+            span = list(range(node.lineno, node.end_lineno + 1))
+            if strict or not any("# nosec" in text.splitlines()[n - 1] for n in span):
+                results.append({"test_id": "B605", "issue_severity": "HIGH", "filename": "./" + name,
+                                "line_number": span[0], "line_range": span, "issue_text": "shell injection"})
+print(json.dumps({"results": results}))
+"""
+
+
+# ruff stand-in that, like ruff, obeys a config file in the checkout unless the
+# caller passes --isolated.
+CONFIG_RUFF_STUB = """#!/usr/bin/env python3
+import json, os, sys
+ignored = "--isolated" not in sys.argv and any(
+    os.path.exists(c) and "per-file-ignores" in open(c).read() for c in ("ruff.toml", "pyproject.toml"))
+results = []
+if not ignored:
+    for name in [a for a in sys.argv[1:] if a.endswith(".py")]:
+        for number, line in enumerate(open(name), 1):
+            if "os.system(" in line:
+                results.append({"code": "S605", "filename": os.path.abspath(name),
+                                "location": {"row": number}, "message": "shell injection"})
+print(json.dumps(results))
+"""
+
+
+# the same, but any settings file may hold the ignores, as with ruff's `extend`
+EXTEND_RUFF_STUB = CONFIG_RUFF_STUB.replace(
+    'for c in ("ruff.toml", "pyproject.toml")', 'for c in os.listdir(".") if os.path.isfile(c) and not c.endswith(".py")')
+assert EXTEND_RUFF_STUB != CONFIG_RUFF_STUB
+
+
+def load_action():
+    spec = importlib.util.spec_from_file_location("hg_action_markers", ACTION_DIR / "hg_action.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def tool_on_system(name):
@@ -91,13 +157,22 @@ class ActionHarness(unittest.TestCase):
             target.write_text(
                 "import sys, json\nout = sys.argv[sys.argv.index('--output') + 1]\n"
                 f"open(out, 'w').write({json.dumps(json.dumps(fixed_report))})\nsys.exit(0)\n")
+        elif scanner_mode == "first_pass_only":
+            report = {"findings": [], "files": [{"path": "a.py", "status": "examined", "examined_by": ["ruff"]}],
+                      "stats": {"state": "complete", "tools_run": ["ruff"], "tools_skipped": [],
+                                "files_examined": 1}}
+            target.write_text(
+                "import sys\nif '--ignore-inline-suppressions' in sys.argv: sys.exit(0)\n"
+                "out = sys.argv[sys.argv.index('--output') + 1]\n"
+                f"open(out, 'w').write({json.dumps(json.dumps(report))})\n")
         # "absent": leave the scanner out entirely
         return tree / "integrations" / "github-action"
 
     def run_case(self, changed, *, scanner_mode="real", tools=("ruff", "bandit"),
                  block_on="HIGH", max_files="50", skip="*.test.*,*.spec.*,*.md,*.json,*.yaml",
                  prescan_enabled="true", push_event=False, bandit_json=None,
-                 fixed_report=None, extra_env=None):
+                 fixed_report=None, extra_env=None, bandit_stub=BANDIT_STUB, ruff_stub=RUFF_STUB,
+                 base_moves_on=None):
         self.base = self.git("rev-parse", "HEAD").strip()
         shutil.rmtree(self.tmp / "runner_temp", ignore_errors=True)
         for name, content in changed.items():
@@ -107,9 +182,18 @@ class ActionHarness(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "change")
         head = self.git("rev-parse", "HEAD").strip()
+        if base_moves_on:
+            # what actions/checkout gives a pull_request: the change merged into a newer base
+            self.git("checkout", "-q", "--detach", self.base)
+            for name, content in base_moves_on.items():
+                (self.repo / name).write_text(content)
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "base moves on")
+            self.base = self.git("rev-parse", "HEAD").strip()
+            self.git("merge", "-q", "--no-ff", "-m", "merge", head)
 
         for t in tools:
-            self.make_stub(t, RUFF_STUB if t == "ruff" else BANDIT_STUB)
+            self.make_stub(t, ruff_stub if t == "ruff" else bandit_stub)
         action_dir = self.build_action_tree(scanner_mode, fixed_report)
         runner_temp = self.tmp / "runner_temp"
         runner_temp.mkdir(exist_ok=True)
@@ -319,6 +403,283 @@ class ResultStates(ActionHarness):
         text = ACTION_YML.read_text()
         for dead in ("comment_mode", "min_severity", "hermaguard_args"):
             self.assertNotIn(dead, text)
+
+
+class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
+    """The change under review must not be able to hide its own findings."""
+
+    VULN = "import os\nos.system(input())\n"
+    RULES = '- rule_id: X\n  pattern: "shell injection"\n'
+
+    def commit_to_base(self, files):
+        for name, content in files.items():
+            (self.repo / name).write_text(content)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "already on the base branch")
+
+    def high(self, filename="a.py", line=2):
+        return {"results": [{"test_id": "B605", "issue_severity": "HIGH", "filename": filename,
+                             "line_number": line, "issue_text": "shell injection"}]}
+
+    def test_rules_file_added_by_the_change_hides_nothing(self):
+        for name in ("hermaguard-rules.yaml", ".kensei/hermaguard-rules.yaml"):
+            with self.subTest(name=name):
+                r = self.run_case({"a.py": self.VULN + f"# {name}\n", name: self.RULES},
+                                  bandit_json=self.high())
+                self.assertEqual(r.exit_code, 1, r.comment)
+                self.assertIn("shell injection", r.comment)
+                self.assertIn("edits scanner settings", r.comment)
+                shutil.rmtree(self.repo / ".kensei", ignore_errors=True)
+                (self.repo / "hermaguard-rules.yaml").unlink(missing_ok=True)
+                self.git("add", "-A")
+                self.git("commit", "-q", "--allow-empty", "-m", "reset")
+
+    def test_rules_already_on_the_base_still_apply_and_are_counted(self):
+        self.commit_to_base({"hermaguard-rules.yaml": self.RULES})
+        r = self.run_case({"a.py": self.VULN}, bandit_json=self.high())
+        self.assertEqual(r.exit_code, 0, r.comment)
+        self.assertIn("Suppressed by rules from the base revision | 1", r.comment)
+
+    def test_suppression_comment_added_by_the_change_still_counts(self):
+        r = self.run_case({"a.py": "import os\nos.system(input())  # nosec\n"},
+                          bandit_stub=NOSEC_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 1, r.comment)
+        self.assertIn("in code this change touches", r.comment)
+        self.assertNotIn("No issues found", r.comment)
+
+    def test_suppression_comment_already_on_the_base_does_not_block(self):
+        self.commit_to_base({"a.py": "import os\nos.system(input())  # nosec\n"})
+        r = self.run_case({"a.py": "import os\nos.system(input())  # nosec\nx = 1\n"},
+                          bandit_stub=NOSEC_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 0, r.comment)
+        self.assertIn("on other lines (not counted) | 1", r.comment)
+
+    def test_renaming_a_file_does_not_make_old_comments_new(self):
+        body = "import os\nos.system(input())  # nosec\n" + "".join(f"v{i} = {i}\n" for i in range(20))
+        self.commit_to_base({"old_name.py": body})
+        self.git("mv", "old_name.py", "new_name.py")
+        r = self.run_case({"new_name.py": body + "y = 2\n"}, bandit_stub=NOSEC_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 0, r.comment)
+
+    def test_new_comment_still_counts_when_the_base_branch_has_moved(self):
+        # On pull_request events the checkout is a merge of the change into the
+        # base branch, so line numbers can differ from the change's own branch.
+        body = "import os\n" + "".join(f"v{i} = {i}\n" for i in range(10))
+        self.commit_to_base({"a.py": body})
+        r = self.run_case({"a.py": body + "os.system(input())  # nosec\n"}, bandit_stub=NOSEC_BANDIT_STUB,
+                          base_moves_on={"a.py": "import re\nimport sys\nimport json\n" + body})
+        self.assertEqual(r.exit_code, 1, r.comment)
+        self.assertIn("in code this change touches", r.comment)
+
+    def test_ruff_settings_edited_by_the_change_hide_nothing(self):
+        for name, text in (("ruff.toml", '[lint.per-file-ignores]\n"a.py" = ["ALL"]\n'),
+                           ("pyproject.toml", '[tool.ruff.lint.per-file-ignores]\n"a.py" = ["ALL"]\n')):
+            with self.subTest(name=name):
+                start = self.git("rev-parse", "HEAD").strip()
+                r = self.run_case({"a.py": self.VULN, name: text}, ruff_stub=CONFIG_RUFF_STUB)
+                # ruff findings are MEDIUM, below the blocking threshold: they must be shown
+                self.assertIn("shell injection", r.comment)
+                self.assertIn("in code this change touches", r.comment)
+                self.assertNotIn("No issues found", r.comment)
+                self.git("reset", "-q", "--hard", start)
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "reading ruff settings needs tomllib")
+    def test_file_that_ruff_settings_extend_hides_nothing(self):
+        ignores = '[lint.per-file-ignores]\n"a.py" = ["ALL"]\n'
+        layouts = {
+            "plain": ({"ruff.toml": 'extend = "lint-base.toml"\n'}, "lint-base.toml"),
+            "from pyproject": ({"pyproject.toml": '[tool.ruff]\nextend = "./cfg.txt"\n'}, "cfg.txt"),
+            "two steps": ({"ruff.toml": 'extend = "one.toml"\n', "one.toml": 'extend = "two.toml"\n'}, "two.toml"),
+            "escaped name": ({"ruff.toml": 'extend = "lint\\u002dbase.toml"\n'}, "lint-base.toml"),
+        }
+        for label, (base, edited) in layouts.items():
+            with self.subTest(layout=label):
+                start = self.git("rev-parse", "HEAD").strip()
+                self.commit_to_base(dict(base, **{edited: "line-length = 100\n"}))
+                r = self.run_case({"a.py": self.VULN, edited: ignores}, ruff_stub=EXTEND_RUFF_STUB)
+                self.assertIn("in code this change touches", r.comment)
+                self.assertIn("edits scanner settings", r.comment)
+                self.assertIn(edited, r.comment)
+                self.git("reset", "-q", "--hard", start)
+
+    def test_suppression_on_another_line_of_the_statement_still_counts(self):
+        # bandit reports the first line; the marker can sit on any line of the call
+        old = "import os\nos.system(\n    'ls',\n)\n"
+        self.commit_to_base({"a.py": old})
+        r = self.run_case({"a.py": old.replace("'ls'", "'ls ' + input()").replace("\n)", "\n)  # nosec")},
+                          bandit_stub=MULTILINE_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 1, r.comment)
+
+    def test_making_an_already_hidden_statement_worse_counts(self):
+        old = "import os\nos.system(\n    'ls',\n)  # nosec\n"
+        self.commit_to_base({"a.py": old})
+        r = self.run_case({"a.py": old.replace("'ls'", "'ls ' + input()")}, bandit_stub=MULTILINE_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 1, r.comment)
+
+    def test_editing_elsewhere_in_the_file_leaves_old_suppressions_alone(self):
+        old = "import os\nos.system(\n    'ls',\n)  # nosec\n"
+        self.commit_to_base({"a.py": old})
+        r = self.run_case({"a.py": old + "x = 1\n"}, bandit_stub=MULTILINE_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 0, r.comment)
+
+    def test_words_and_comments_that_hide_nothing_do_not_count(self):
+        old = "import os\nos.system(input())  # nosec\n"
+        for extra in ("elapsed_nanoseconds = 0\n", "URL = 'x'  # noqa: E501\n", "# nosemgrep\nx = 1\n",
+                      "y = 2  # nosec\n", "# ruff: noqa\n"):
+            with self.subTest(extra=extra):
+                start = self.git("rev-parse", "HEAD").strip()
+                self.commit_to_base({"a.py": old})
+                r = self.run_case({"a.py": old + extra}, bandit_stub=NOSEC_BANDIT_STUB)
+                self.assertEqual(r.exit_code, 0, r.comment)
+                self.git("reset", "-q", "--hard", start)
+
+    def test_which_comments_reach_beyond_their_own_line(self):
+        act = load_action()
+        cases = (("eslint", "// eslint-disable-next-line no-undef", 9, 10), ("semgrep", "# nosemgrep", 9, 10),
+                 ("eslint", "/* eslint-disable */", 1, 10), ("eslint", "/* eslint no-undef: 0 */", 1, 10),
+                 ("eslint", "/* eslint-disable-next-line", 8, 10), ("ruff", "# ruff: noqa", 1, 10),
+                 ("ruff", "# flake8: noqa", 1, 10), ("gosec", "// #nosec G204", 5, 10))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "f")
+            for tool, comment, at, finding in cases:
+                with self.subTest(comment=comment):
+                    Path(path).write_text("\n" * (at - 1) + comment + "\n" + "\n" * 10)
+                    marks = {"a": act.new_markers(path, [at])}
+                    def new(t, line=finding):
+                        f = {"tool": t, "rule_id": "no-undef", "file": "a", "line": line}
+                        return len(act.hidden_by_comments({"findings": []}, {"findings": [f]}, {"a": [at]}, marks)[0])
+                    self.assertEqual((new(tool), new("bandit")), (1, 0))
+            for text in ("a\rb # nosec\n", "a\u2028b\n"):
+                Path(path).write_bytes(text.encode())
+                self.assertEqual(act.new_markers(path, [1])["reach"][0][0], "*")
+            Path(path).write_bytes(b"a = 1\r\nb = 2\r\n")
+            self.assertEqual(act.new_markers(path, [1, 2]), {})
+
+    def test_comment_that_only_lowers_the_severity_counts_as_hiding(self):
+        act = load_action()
+        f = {"tool": "eslint", "rule_id": "no-dupe-keys", "file": "a.js", "line": 9, "severity": "HIGH"}
+        low = dict(f, severity="MEDIUM")
+        marks = {"a.js": {"reach": [["eslint", 0, 99, "no-dupe-keys: warn"]], "gaps": []}}
+        new, old = act.hidden_by_comments({"findings": [low]}, {"findings": [f]}, {"a.js": [1]}, marks)
+        self.assertEqual(([x["severity"] for x in new], old), (["HIGH"], []))
+        new, old = act.hidden_by_comments({"findings": [low]}, {"findings": [f]}, {"a.js": [1]}, {})
+        self.assertEqual((new, len(old)), ([], 1))
+        self.assertEqual(act.hidden_by_comments({"findings": [f]}, {"findings": [f]}, {"a.js": [9]}, marks), ([], []))
+
+    def test_lowered_finding_is_listed_once_at_its_real_severity(self):
+        stub = ("#!/usr/bin/env python3\nimport json, sys\nsev = 'HIGH' if '--ignore-nosec' in sys.argv else 'LOW'\n"
+                "print(json.dumps({'results': [{'test_id': 'B1', 'issue_severity': sev, 'filename': './a.py', "
+                "'line_number': 1, 'line_range': [1], 'issue_text': 'lowered finding'}]}))\n")
+        r = self.run_case({"a.py": "x = 1\n"}, bandit_stub=stub)
+        self.assertEqual((r.exit_code, r.comment.count("lowered finding")), (1, 1), r.comment)
+
+    def test_only_findings_a_comment_newly_reaches_count(self):
+        act = load_action()
+        off, on, dup = "/* eslint-disable */", "/* eslint-enable */", "x = { a: 1, a: 2 };"
+        cases = (("deleted enable: above it", f"{off}\n{dup}\n{dup}\n", [], [2], [[3, on]], 2, 0),
+                 ("deleted enable: below it", f"{off}\n{dup}\n{dup}\n", [], [2], [[3, on]], 3, 1),
+                 ("deleted enable of another rule", f"{off}\n{dup}\n", [], [1], [[2, "/* eslint-enable no-undef */"]], 2, 0),
+                 ("new disable: above it", f"{dup}\n{off}\n{dup}\n", [2], [], [], 1, 0),
+                 ("new disable: below it", f"{dup}\n{off}\n{dup}\n", [2], [], [], 3, 1),
+                 ("new disable of another rule", f"/* eslint-disable no-console -- noisy */\n{dup}\n", [1], [], [], 2, 0),
+                 ("new disable of this rule", f"/* eslint-disable no-console, no-dupe-keys */\n{dup}\n", [1], [], [], 2, 1),
+                 ("new disable over two lines", f"/* eslint-disable no-console,\n no-dupe-keys */\n{dup}\n", [1], [], [], 3, 1),
+                 # where a comment stops is not worked out, because text can fake it
+                 ("description that mentions enable", f"/* eslint-disable no-dupe-keys -- eslint-enable */\n{dup}\n", [1], [], [], 2, 1),
+                 ("string that looks like an enable", f"{off}\ns = '{on}';\n{dup}\n", [1], [], [], 3, 1),
+                 ("enable of another rule", f"{off}\n/* eslint-enable no-undef */\n{dup}\n", [1], [], [], 3, 1),
+                 ("a longer rule name is another rule", f"/* eslint-disable no-dupe-keys-x */\n{dup}\n", [1], [], [], 2, 0),
+                 ("setting for the whole file", f"{dup}\n/* eslint no-dupe-keys: 0 */\n", [2], [], [], 1, 1),
+                 ("declared globals", f"{dup}\n/* global foo */\n", [2], [], [], 1, 1),
+                 ("setting for another rule", f"{dup}\n/* eslint no-undef: 0 */\n", [2], [], [], 1, 0))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "f.js")
+            for label, text, added, gaps, removed, line, count in cases:
+                with self.subTest(label):
+                    Path(path).write_text(text)
+                    f = {"tool": "eslint", "rule_id": "no-dupe-keys", "file": "f.js", "line": line}
+                    marks = {"f.js": act.new_markers(path, added, gaps, removed)}
+                    new, _ = act.hidden_by_comments({"findings": []}, {"findings": [f]}, {"f.js": added}, marks)
+                    self.assertEqual(len(new), count)
+
+    def test_deleting_the_end_of_a_suppression_counts(self):
+        body = "import os\n# ruff: enable[S605]\nos.system(input())\n"
+        self.commit_to_base({"a.py": body, "b.js": "/* eslint-disable */\nx;\n/* eslint-enable */\ny;\n",
+                             "c.py": "# nosemgrep\n\nx = 1\n", "d.py": "f(\n  1,\n  2,\n)\nx = 1\n"})
+        base = self.git("rev-parse", "HEAD").strip()
+        for name, text in {"a.py": body.replace("# ruff: enable[S605]\n", ""), "b.js": "/* eslint-disable */\nx;\ny;\n",
+                           "c.py": "# nosemgrep\nx = 1\n", "d.py": "f(\n  1,\n)\nx = 1\n"}.items():
+            (self.repo / name).write_text(text)
+        self.git("commit", "-qam", "change")
+        act, old = load_action(), os.getcwd()
+        os.chdir(self.repo)
+        try:
+            for name, tool, line, end, new in (("a.py", "ruff", 2, 2, 1), ("a.py", "bandit", 2, 2, 0),
+                                               ("b.js", "eslint", 3, 3, 1), ("c.py", "semgrep", 2, 2, 1),
+                                               ("d.py", "bandit", 1, 3, 1), ("d.py", "bandit", 4, 4, 0)):
+                with self.subTest(name=name, tool=tool, line=line):
+                    added, gaps, removed = act.changed_lines(base, "HEAD", None, name)
+                    f = {"tool": tool, "rule_id": "r", "file": name, "line": line, "start_line": line, "end_line": end}
+                    marks = {name: act.new_markers(name, added, gaps, removed)}
+                    out = act.hidden_by_comments({"findings": []}, {"findings": [f]}, {name: added}, marks)
+                    self.assertEqual(len(out[0]), new)
+        finally:
+            os.chdir(old)
+
+    def test_new_link_to_a_file_with_suppressions_counts(self):
+        self.commit_to_base({"payload.txt": "import os\nos.system(input())  # nosec\n"})
+        (self.repo / "a.py").symlink_to("payload.txt")
+        r = self.run_case({"b.py": "x = 1\n"}, bandit_stub=NOSEC_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 1, r.comment)
+
+    def test_comment_does_not_show_where_the_runner_keeps_the_checkout(self):
+        r = self.run_case({"a.py": self.VULN}, ruff_stub=CONFIG_RUFF_STUB)   # reports absolute paths
+        self.assertIn("`a.py:2`", r.comment)
+        self.assertNotIn(str(self.repo), r.comment)
+
+    def test_extended_settings_left_alone_still_apply(self):
+        self.commit_to_base({"ruff.toml": 'extend = "lint-base.toml"\n',
+                             "lint-base.toml": '[lint.per-file-ignores]\n"a.py" = ["ALL"]\n'})
+        r = self.run_case({"a.py": self.VULN}, ruff_stub=EXTEND_RUFF_STUB)
+        self.assertNotIn("shell injection", r.comment)
+
+    def test_ruff_settings_already_on_the_base_still_apply(self):
+        self.commit_to_base({"ruff.toml": '[lint.per-file-ignores]\n"a.py" = ["ALL"]\n'})
+        r = self.run_case({"a.py": self.VULN}, ruff_stub=CONFIG_RUFF_STUB)
+        self.assertNotIn("shell injection", r.comment)
+        self.assertIn("No issues found", r.comment)
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "reading pyproject.toml needs tomllib")
+    def test_other_pyproject_edits_do_not_override_base_ruff_settings(self):
+        ignores = '[tool.ruff.lint.per-file-ignores]\n"a.py" = ["ALL"]\n'
+        self.commit_to_base({"pyproject.toml": ignores})
+        r = self.run_case({"a.py": self.VULN, "pyproject.toml": ignores + '[project]\nname = "x"\n'},
+                          ruff_stub=CONFIG_RUFF_STUB)
+        self.assertNotIn("shell injection", r.comment)
+
+    def test_marking_a_file_binary_does_not_make_new_comments_old(self):
+        r = self.run_case({"a.py": "import os\nos.system(input())  # nosec\n", ".gitattributes": "a.py -diff\n"},
+                          bandit_stub=NOSEC_BANDIT_STUB)
+        self.assertEqual(r.exit_code, 1, r.comment)
+        self.assertIn("in code this change touches", r.comment)
+
+    def test_tool_failing_only_on_the_second_scan_is_not_clean(self):
+        stub = "#!/bin/sh\ncase \"$*\" in *--ignore-noqa*) echo boom >&2; exit 2;; esac\necho '[]'\n"
+        r = self.run_case({"a.py": "x = 1\n"}, ruff_stub=stub)
+        self.assertEqual((r.state, r.exit_code), ("partial", 1), r.comment)
+        self.assertNotIn("No issues found", r.comment)
+
+    def test_a_file_bandit_cannot_parse_is_not_a_clean_scan(self):
+        unread = {"results": [], "errors": [{"filename": "./a.py", "reason": "syntax error while parsing AST"}]}
+        r = self.run_case({"a.py": "x = 1\n"}, bandit_json=unread)
+        self.assertEqual((r.state, r.exit_code), ("partial", 1), r.comment)
+        self.assertIn("could not parse", r.comment)
+        self.assertNotIn("No issues found", r.comment)
+
+    def test_result_is_not_clean_when_the_second_scan_is_missing(self):
+        r = self.run_case({"a.py": "x = 1\n"}, scanner_mode="first_pass_only")
+        self.assertEqual((r.state, r.exit_code), ("partial", 1), r.comment)
+        self.assertNotIn("No issues found", r.comment)
 
 
 if __name__ == "__main__":

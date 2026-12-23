@@ -16,6 +16,7 @@ Requirements: Python 3.10+, no pip deps (stdlib only).
 Run: python3 hermaguard-feedback.py
 """
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -95,7 +96,16 @@ def get_db():
         CREATE INDEX IF NOT EXISTS idx_acceptance_finding ON acceptance_events(finding_id);
     """)
     conn.commit()
+    _ensure_columns(conn)
     return conn
+
+
+def _ensure_columns(conn):
+    """Add columns introduced after a database was first created."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(suppression_rules_cache)")}
+    if "file_scope" not in columns:
+        conn.execute("ALTER TABLE suppression_rules_cache ADD COLUMN file_scope TEXT")
+        conn.commit()
 
 
 # ── MCP Protocol (stdio JSON-RPC) ───────────────────────────────────────────
@@ -195,6 +205,7 @@ def tool_list_tools(conn):
                 "type": "object",
                 "properties": {
                     "finding_id": {"type": "string", "description": "Finding ID (e.g., HG-001)"},
+                    "run_id": {"type": "string", "description": "Run the finding belongs to. Default: the latest run with this ID."},
                     "action": {"type": "string", "enum": ["fixed", "dismissed-false-positive", "dismissed-not-relevant", "accepted-deferred"]},
                     "note": {"type": "string", "description": "Optional note explaining the action"},
                 },
@@ -294,13 +305,29 @@ def tool_record_findings(conn, args):
 
     for f in findings_list:
         fid = f.get("id", str(uuid.uuid4())[:8])
+        # Finding ids restart every run. Keep the plain id for its first run and
+        # prefix later ones, so one run never overwrites another's history.
+        owner = conn.execute("SELECT run_id FROM findings WHERE finding_id = ?", (fid,)).fetchone()
+        if owner and owner["run_id"] != run_id:
+            fid = f"{run_id}/{fid}"
         cross = ",".join(f.get("cross_agent_agreement", [])) if f.get("cross_agent_agreement") else ""
+        # Recording a run again keeps the feedback, unless the finding changed.
         conn.execute(
-            """INSERT OR REPLACE INTO findings
+            """INSERT INTO findings
                (finding_id, run_id, severity, source_agent, cross_agent_agreement,
                 file_path, line_range, trigger_condition, consequence, recommendation,
                 source_prescan, prescan_tool, prescan_rule, status)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
+               ON CONFLICT(finding_id) DO UPDATE SET
+                 severity = excluded.severity, source_agent = excluded.source_agent,
+                 cross_agent_agreement = excluded.cross_agent_agreement,
+                 line_range = excluded.line_range, consequence = excluded.consequence,
+                 recommendation = excluded.recommendation, source_prescan = excluded.source_prescan,
+                 prescan_tool = excluded.prescan_tool, prescan_rule = excluded.prescan_rule,
+                 status = CASE WHEN findings.trigger_condition IS excluded.trigger_condition
+                                AND findings.file_path IS excluded.file_path
+                               THEN findings.status ELSE 'open' END,
+                 file_path = excluded.file_path, trigger_condition = excluded.trigger_condition""",
             (
                 fid, run_id,
                 f.get("severity", "UNKNOWN"),
@@ -322,17 +349,26 @@ def tool_record_findings(conn, args):
 
 
 def tool_accept_finding(conn, args):
-    fid = args["finding_id"]
+    requested = args["finding_id"]
     action = args["action"]
     note = args.get("note", "")
 
     now = datetime.now(timezone.utc).isoformat()
 
-    # Update finding status
-    cursor = conn.execute("UPDATE findings SET status = ?, status_updated_at = ?, status_note = ? WHERE finding_id = ?",
-                          (action, now, note, fid))
-    if cursor.rowcount == 0:
-        return {"error": f"Finding {fid} not found"}
+    # The id as stored, or the plain id within a later run; newest run first.
+    matches = conn.execute(
+        """SELECT f.finding_id, f.run_id FROM findings f LEFT JOIN runs r USING (run_id)
+           WHERE (f.finding_id = :id OR f.finding_id = f.run_id || '/' || :id)
+             AND (:run IS NULL OR f.run_id = :run)
+           ORDER BY r.timestamp DESC, f.rowid DESC""",
+        {"id": requested, "run": args.get("run_id")},
+    ).fetchall()
+    if not matches:
+        return {"error": f"Finding {requested} not found"}
+    fid, run_id = matches[0]["finding_id"], matches[0]["run_id"]
+
+    conn.execute("UPDATE findings SET status = ?, status_updated_at = ?, status_note = ? WHERE finding_id = ?",
+                 (action, now, note, fid))
 
     # Record acceptance event
     conn.execute(
@@ -343,31 +379,32 @@ def tool_accept_finding(conn, args):
     # If dismissed as false positive, check if pattern should become a suppression rule
     if action == "dismissed-false-positive":
         row = conn.execute("SELECT file_path, trigger_condition, source_agent FROM findings WHERE finding_id = ?", (fid,)).fetchone()
-        if row:
-            # Count how many times this pattern was dismissed — from the
-            # acceptance EVENTS table, not the findings table: a single
-            # finding row is updated in place, so counting rows would
-            # never reach the threshold for repeated dismissals.
-            pattern = f"{row['source_agent']}:{row['trigger_condition'][:80]}"
+        # A rule belongs to one file, so a finding without a file makes none.
+        if row and row["file_path"]:
+            # Count runs, not clicks or findings: one review that dismisses the
+            # same warning in several places is still one judgement.
+            key = (row["source_agent"], row["trigger_condition"], row["file_path"])
             count = conn.execute(
-                "SELECT COUNT(*) FROM acceptance_events "
-                "WHERE finding_id IN ("
-                "  SELECT finding_id FROM findings WHERE source_agent = ? AND trigger_condition = ?"
-                ") AND action = 'dismissed-false-positive'",
-                (row["source_agent"], row["trigger_condition"]),
+                "SELECT COUNT(DISTINCT run_id) FROM findings WHERE source_agent = ? AND trigger_condition = ? "
+                "AND file_path = ? AND status = 'dismissed-false-positive'", key,
             ).fetchone()[0]
 
             if count >= 3:
-                rule_id = f"suppress-{fid}"
+                _ensure_columns(conn)
+                rule_id = "suppress-" + hashlib.sha256("\0".join(key).encode()).hexdigest()[:12]
                 conn.execute(
                     """INSERT OR REPLACE INTO suppression_rules_cache
-                       (rule_id, pattern, reason, created_at, dismissals)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    (rule_id, pattern, f"Dismissed {count}x as false positive", now, count),
+                       (rule_id, pattern, reason, created_at, dismissals, file_scope)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (rule_id, f"{row['source_agent']}:{row['trigger_condition'][:80]}",
+                     f"Dismissed as false positive in {count} runs", now, count, row["file_path"]),
                 )
 
     conn.commit()
-    return {"status": "recorded", "finding_id": fid, "action": action}
+    result = {"status": "recorded", "finding_id": fid, "run_id": run_id, "action": action}
+    if len(matches) > 1:
+        result["note"] = f"{len(matches)} runs have {requested}; applied to the latest. Pass run_id to choose."
+    return result
 
 
 def tool_query_agent_precision(conn, args):
@@ -435,11 +472,14 @@ def tool_query_agent_precision(conn, args):
 
 
 def tool_get_suppression_rules(conn, args=None):
+    _ensure_columns(conn)
     rows = conn.execute(
-        "SELECT rule_id, pattern, reason, dismissals FROM suppression_rules_cache ORDER BY dismissals DESC"
+        "SELECT rule_id, pattern, reason, dismissals, file_scope FROM suppression_rules_cache "
+        "ORDER BY dismissals DESC"
     ).fetchall()
     return [
-        {"rule_id": r["rule_id"], "pattern": r["pattern"], "reason": r["reason"], "dismissals": r["dismissals"]}
+        {"rule_id": r["rule_id"], "pattern": r["pattern"], "reason": r["reason"],
+         "dismissals": r["dismissals"], "file_scope": r["file_scope"]}
         for r in rows
     ]
 
