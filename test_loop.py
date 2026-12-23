@@ -239,6 +239,17 @@ class TestRulesStayInTheirFile(unittest.TestCase):
                 stats = self.scan(text, rule)["stats"]
                 self.assertEqual((stats["suppressed_findings"], stats["total_findings"]), (hidden, 1 - hidden))
 
+    def test_indentation_inside_a_string_is_part_of_the_code(self):
+        code = "run(\"\"\"\nif allowed:\n    log = 1\n    privileged = 1\n\"\"\")\n"
+        shas = [self.scan(t)["findings"][0]["code_sha"] for t in (code, code.replace("    privileged", "privileged"))]
+        self.assertNotEqual(*shas)
+
+    def test_ruff_findings_cover_the_whole_statement(self):
+        record = {"code": "B905", "filename": "a.py", "message": "m", "location": {"row": 2, "column": 1},
+                  "end_location": {"row": 5, "column": 2}}
+        found = PRES._parse_ruff(json.dumps([record, dict(record, end_location=None)]))
+        self.assertEqual([(f["line"], f["end_line"]) for f in found], [(2, 5), (2, 2)])
+
     def test_a_rule_without_a_fingerprint_still_applies_and_is_counted(self):
         out = self.scan("run('ls')\n", '- rule_id: R1\n  pattern: "assert"\n  file_scope: "a.py"\n')["stats"]
         self.assertEqual((out["suppressed_findings"], out["suppression_rules_without_code"]), (1, 1))

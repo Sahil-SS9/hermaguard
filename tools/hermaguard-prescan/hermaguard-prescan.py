@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 from pathlib import Path
 
 VERSION = "1.1.0"
@@ -209,6 +210,7 @@ def _normalise_ruff_finding(record: object) -> dict | None:
     is_security = bool(re.match(r"^S\d", rule_id))
     location = record.get("location")
     line = location.get("row", 0) if isinstance(location, dict) else 0
+    end = record.get("end_location")
     return {
         "tool": "ruff",
         "rule_id": rule_id,
@@ -218,6 +220,7 @@ def _normalise_ruff_finding(record: object) -> dict | None:
         "severity": "MEDIUM" if is_security else "LOW",
         "file": record.get("filename", ""),
         "line": line,
+        "end_line": max(end.get("row") or 0, line) if isinstance(end, dict) else line,
         "message": record.get("message", ""),
         "category": "security" if is_security else "quality",
     }
@@ -637,7 +640,8 @@ def _in_scope(path: str, scope: str) -> bool:
 
 def add_code_sha(findings: list) -> None:
     """Fingerprint the lines each finding covers, so a dismissal can be tied to
-    that code. Indentation and blank lines do not count, nor does where it is."""
+    that code. Where it is and how deep it is nested do not count. Any other
+    change of whitespace does, because inside a string it can matter."""
     texts: dict = {}
     for f in findings:
         path = f.get("file", "")
@@ -648,8 +652,8 @@ def add_code_sha(findings: list) -> None:
                 texts[path] = []
         line = f.get("line") or 0
         first, last = f.get("start_line") or line, max(f.get("end_line") or 0, line)
-        code = [t.strip() for t in texts[path][first - 1:last] if t.strip()] if first > 0 else []
-        f["code_sha"] = hashlib.sha256("\n".join(code).encode()).hexdigest()[:16] if code else ""
+        code = textwrap.dedent("\n".join(texts[path][first - 1:last])) if first > 0 else ""
+        f["code_sha"] = hashlib.sha256(code.encode()).hexdigest()[:16] if code.strip() else ""
 
 
 def apply_suppression_rules(findings: list, rules: list) -> tuple[list, list]:
