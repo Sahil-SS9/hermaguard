@@ -37,7 +37,7 @@ RULES_PATHS = (".kensei/hermaguard-rules.yaml", "hermaguard-rules.yaml")
 SCANNER_SETTINGS = ("*hermaguard-rules.yaml", "*hermaguard.yaml", "*ruff.toml", "*pyproject.toml",
                     "*.bandit", "*.semgrepignore", "*.eslintrc*", "*eslint.config.*",
                     "*.gosec*", "*clippy.toml")
-HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", re.M)
+HUNK = re.compile(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@")
 # Comments that hide findings away from their own line. One on a line of the
 # finding itself needs no pattern: that line was changed.
 FILE_MARKERS = {
@@ -48,6 +48,9 @@ FILE_MARKERS = {
 }
 ABOVE_MARKERS = {"semgrep": re.compile(r"\bnosem(grep)?\b", re.I),
                  "eslint": re.compile(r"eslint-disable-next-line\b")}
+# Deleting one of these lets an earlier comment reach further down.
+END_MARKERS = {"ruff": re.compile(r"#\s*ruff\s*:\s*enable\b", re.I), "eslint": re.compile(r"eslint-enable\b"),
+               "gosec": re.compile(r"\bgosec:enable\b")}
 ODD_LINE_BREAK = re.compile("\r(?!\n)|[\u2028\u2029]")
 
 
@@ -133,25 +136,37 @@ def changed_names(base: str, head: str) -> list[tuple[str | None, str]]:
     return pairs
 
 
-def added_lines(base: str, head: str, old: str | None, path: str) -> list[int]:
-    """Line numbers in `path` at head that this change added or edited."""
+def changed_lines(base: str, head: str, old: str | None, path: str) -> tuple[list, list, list]:
+    """What this change did to `path`: the line numbers at head it added or
+    edited, the line numbers it only deleted something after, and the text of
+    every line it removed."""
     paths = [p for p in (old, path) if p]
     # --text: a .gitattributes entry must not be able to hide which lines changed
     raw = git_output("--literal-pathspecs", "diff", "-M", "-U0", "--no-color", "--text",
                      "--no-textconv", "--no-ext-diff", base, head, "--", *paths)
     if raw is None:
         raise RuntimeError("git diff failed while reading changed lines")
-    lines: list[int] = []
-    for start, count in HUNK.findall(raw.decode("utf-8", "replace")):
-        lines.extend(range(int(start), int(start) + int(count or 1)))
-    return lines
+    added, gaps, removed, in_hunk = [], [], [], False
+    for text in raw.decode("utf-8", "replace").split("\n"):
+        hunk = HUNK.match(text)
+        if hunk:
+            start, count, in_hunk = int(hunk[1]), int(hunk[2] or 1), True
+            added.extend(range(start, start + count))
+            if not count:
+                gaps.append(start)
+        elif text.startswith("diff --git "):
+            in_hunk = False
+        elif in_hunk and text.startswith("-"):
+            removed.append(text[1:])
+    return added, gaps, removed
 
 
-def new_markers(path: str, lines: list) -> dict:
-    """Suppression comments on the added lines that reach beyond their own
+def new_markers(path: str, lines: list, gaps: list = (), removed: list = ()) -> dict:
+    """Where this change let suppression comments reach beyond their own
     statement: {"file": tools hidden from anywhere in the file, "above":
-    {tool: lines whose next line is hidden}}. A comment hides only its own tool's
-    findings. "*" means every tool, where line numbers cannot be relied on: a
+    {tool: lines whose next line is hidden}, "gaps": lines something was deleted
+    after}. That is comments it added, and older ones that a deletion moved onto
+    other code. A comment hides only its own tool's findings. "*" means every tool, where line numbers cannot be relied on: a
     link, whose content lives in another file, or unusual line breaks, which git
     does not count."""
     if os.path.islink(path):
@@ -164,10 +179,12 @@ def new_markers(path: str, lines: list) -> dict:
         return {"file": ["*"], "above": {}}
     text = text.split("\n")
     added = [(n, text[n - 1]) for n in lines if n <= len(text)]
-    whole = [tool for tool, marker in FILE_MARKERS.items() if any(marker.search(t) for _, t in added)]
+    whole = [tool for tool, marker in FILE_MARKERS.items() if any(marker.search(t) for _, t in added)
+             or any(END_MARKERS[tool].search(t) for t in removed)]
+    added += [(n, text[n - 1]) for n in gaps if 0 < n <= len(text)]
     above = {tool: found for tool, marker in ABOVE_MARKERS.items()
              if (found := [n for n, t in added if marker.search(t)])}
-    return {"file": whole, "above": above} if whole or above else {}
+    return {"file": whole, "above": above, "gaps": list(gaps)} if whole or above or gaps else {}
 
 
 def ruff_table(rev: str, path: str):
@@ -283,8 +300,9 @@ def cmd_select(env) -> int:
     scanned = (git_output("rev-parse", "HEAD") or head.encode()).decode().strip()
     pairs = changed_names(base, scanned)
     old_name = {new: old for old, new in pairs}
-    manifest["added_lines"] = {p: added_lines(base, scanned, old_name.get(p), p) for p in scan_list}
-    manifest["new_markers"] = {p: new_markers(p, lines) for p, lines in manifest["added_lines"].items()}
+    changes = {p: changed_lines(base, scanned, old_name.get(p), p) for p in scan_list}
+    manifest["added_lines"] = {p: added for p, (added, _, _) in changes.items()}
+    manifest["new_markers"] = {p: new_markers(p, *change) for p, change in changes.items()}
     marker = work / "ruff_settings_changed"
     marker.unlink(missing_ok=True)
     extended, unsure = ruff_extended_files(scanned)
@@ -367,22 +385,29 @@ def repo_path(name) -> str:
     return os.path.relpath(os.path.realpath(str(name)), os.path.realpath(os.getcwd()))
 
 
+def finding_key(f: dict) -> tuple:
+    return (f.get("tool"), f.get("rule_id"), repo_path(f.get("file", "")), f.get("line"))
+
+
 def hidden_by_comments(report: dict, strict: dict, added: dict, markers: dict | None = None) -> tuple[list, list]:
-    """Findings only the comment-ignoring scan sees, split into those this change
-    is responsible for and those that were hidden before it.
+    """Findings the comment-ignoring scan sees and the normal one does not, or
+    rates lower, split into those this change is responsible for and those that
+    were hidden before it.
 
     A marker can sit on any line of a statement, on the line above, or at the top
     of a file, while the finding is reported on another line. So the change is
     responsible when it touched any line of the finding, or added a marker that
     reaches it."""
-    def key(f):
-        return (f.get("tool"), f.get("rule_id"), repo_path(f.get("file", "")), f.get("line"))
+    def rank(f):
+        return SEVERITIES.index(norm_severity(f.get("severity")))    # 0 is the worst
 
     paths = {repo_path(p): p for p in added}     # a link is reported under its real name or its own
-    seen = {key(f) for f in report["findings"]}
+    seen: dict = {}
+    for f in report["findings"]:
+        seen[finding_key(f)] = min(rank(f), seen.get(finding_key(f), len(SEVERITIES)))
     new, old = [], []
     for f in strict["findings"]:
-        if key(f) in seen:
+        if seen.get(finding_key(f), len(SEVERITIES)) <= rank(f):
             continue
         path = paths.get(repo_path(f.get("file", "")))
         line = f.get("line") or 0
@@ -390,6 +415,7 @@ def hidden_by_comments(report: dict, strict: dict, added: dict, markers: dict | 
         touched = range(first, max(f.get("end_line") or 0, line) + 1)
         marks = (markers or {}).get(path) or {}
         mine = (any(n in touched for n in added.get(path, []))
+                or any(n in touched[:-1] for n in marks.get("gaps", []))
                 or any(t in ("*", tool) for t in marks.get("file", []))
                 or first - 1 in marks.get("above", {}).get(tool, []))
         (new if mine else old).append(f)
@@ -547,7 +573,8 @@ def cmd_report(env) -> int:
         else:
             hidden_now, hidden_before = hidden_by_comments(report, strict, manifest.get("added_lines", {}),
                                                            manifest.get("new_markers", {}))
-            findings += hidden_now
+            replaced = {finding_key(f) for f in hidden_now}      # listed once, at the real severity
+            findings = [f for f in findings if finding_key(f) not in replaced] + hidden_now
     counts = count_by_severity(findings)
     code, decision_text = decide(state, counts, block_on, prescan_enabled)
     comment = render_comment(state=state, reason=reason, manifest=manifest, report=report,

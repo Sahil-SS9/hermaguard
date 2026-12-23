@@ -555,6 +555,48 @@ class ChangeCannotSwitchOffItsOwnCheck(ActionHarness):
             Path(path).write_bytes(b"a = 1\r\nb = 2\r\n")
             self.assertEqual(act.new_markers(path, [1, 2]), {})
 
+    def test_comment_that_only_lowers_the_severity_counts_as_hiding(self):
+        act = load_action()
+        f = {"tool": "eslint", "rule_id": "no-dupe-keys", "file": "a.js", "line": 9, "severity": "HIGH"}
+        low = dict(f, severity="MEDIUM")
+        marks = {"a.js": {"file": ["eslint"], "above": {}}}
+        new, old = act.hidden_by_comments({"findings": [low]}, {"findings": [f]}, {"a.js": [1]}, marks)
+        self.assertEqual(([x["severity"] for x in new], old), (["HIGH"], []))
+        new, old = act.hidden_by_comments({"findings": [low]}, {"findings": [f]}, {"a.js": [1]}, {})
+        self.assertEqual((new, len(old)), ([], 1))
+        self.assertEqual(act.hidden_by_comments({"findings": [f]}, {"findings": [f]}, {"a.js": [9]}, marks), ([], []))
+
+    def test_lowered_finding_is_listed_once_at_its_real_severity(self):
+        stub = ("#!/usr/bin/env python3\nimport json, sys\nsev = 'HIGH' if '--ignore-nosec' in sys.argv else 'LOW'\n"
+                "print(json.dumps({'results': [{'test_id': 'B1', 'issue_severity': sev, 'filename': './a.py', "
+                "'line_number': 1, 'line_range': [1], 'issue_text': 'lowered finding'}]}))\n")
+        r = self.run_case({"a.py": "x = 1\n"}, bandit_stub=stub)
+        self.assertEqual((r.exit_code, r.comment.count("lowered finding")), (1, 1), r.comment)
+
+    def test_deleting_the_end_of_a_suppression_counts(self):
+        body = "import os\n# ruff: enable[S605]\nos.system(input())\n"
+        self.commit_to_base({"a.py": body, "b.js": "/* eslint-disable */\nx;\n/* eslint-enable */\ny;\n",
+                             "c.py": "# nosemgrep\n\nx = 1\n", "d.py": "f(\n  1,\n  2,\n)\nx = 1\n"})
+        base = self.git("rev-parse", "HEAD").strip()
+        for name, text in {"a.py": body.replace("# ruff: enable[S605]\n", ""), "b.js": "/* eslint-disable */\nx;\ny;\n",
+                           "c.py": "# nosemgrep\nx = 1\n", "d.py": "f(\n  1,\n)\nx = 1\n"}.items():
+            (self.repo / name).write_text(text)
+        self.git("commit", "-qam", "change")
+        act, old = load_action(), os.getcwd()
+        os.chdir(self.repo)
+        try:
+            for name, tool, line, end, new in (("a.py", "ruff", 2, 2, 1), ("a.py", "bandit", 2, 2, 0),
+                                               ("b.js", "eslint", 3, 3, 1), ("c.py", "semgrep", 2, 2, 1),
+                                               ("d.py", "bandit", 1, 3, 1), ("d.py", "bandit", 4, 4, 0)):
+                with self.subTest(name=name, tool=tool, line=line):
+                    added, gaps, removed = act.changed_lines(base, "HEAD", None, name)
+                    f = {"tool": tool, "rule_id": "r", "file": name, "line": line, "start_line": line, "end_line": end}
+                    marks = {name: act.new_markers(name, added, gaps, removed)}
+                    out = act.hidden_by_comments({"findings": []}, {"findings": [f]}, {name: added}, marks)
+                    self.assertEqual(len(out[0]), new)
+        finally:
+            os.chdir(old)
+
     def test_new_link_to_a_file_with_suppressions_counts(self):
         self.commit_to_base({"payload.txt": "import os\nos.system(input())  # nosec\n"})
         (self.repo / "a.py").symlink_to("payload.txt")
