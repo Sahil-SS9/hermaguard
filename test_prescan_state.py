@@ -472,6 +472,15 @@ class RustIsOptIn(unittest.TestCase):
                 self.assertEqual((state, found), ("complete", {(top + "src/lib.rs", "clippy::eq_op", "LOW", 3, 4)}))
 
     @unittest.skipUnless(shutil.which("cargo-clippy"), "needs cargo and clippy")
+    def test_a_crate_that_denies_warnings_is_read_to_the_end(self):
+        for level in ("deny", "forbid"):
+            with self.subTest(level=level):
+                files = {"Cargo.toml": self.TOML, "src/lib.rs": f"#![{level}(warnings)]\n" + self.BAD,
+                         "tests/t.rs": "#[test]\nfn t() { assert!(t::f(1)); let v = vec![1]; assert!(v.len() == 0 || true); }\n"}
+                state, found, _, _ = self.scan(files, ["src/lib.rs", "tests/t.rs"], allow_build=True)
+                self.assertEqual((state, {f[0] for f in found}), ("complete", {"src/lib.rs", "tests/t.rs"}))
+
+    @unittest.skipUnless(shutil.which("cargo-clippy"), "needs cargo and clippy")
     def test_workspace_members_keep_their_paths(self):
         files = {"Cargo.toml": '[workspace]\nmembers = ["a"]\nresolver = "2"\n', "a/Cargo.toml": self.TOML, "a/src/lib.rs": self.BAD}
         state, found, _, _ = self.scan(files, ["a/src/lib.rs"], allow_build=True)
@@ -483,6 +492,9 @@ class RustIsOptIn(unittest.TestCase):
             with self.subTest(text=text):
                 state, found, out, _ = self.scan({"Cargo.toml": self.TOML, "src/lib.rs": text}, ["src/lib.rs"], allow_build=True)
                 self.assertEqual((state, found), ("unavailable", set()))
+        broken = {"Cargo.toml": "[package\n", "src/lib.rs": self.BAD}
+        state, found, _, _ = self.scan(broken, ["src/lib.rs"], allow_build=True)
+        self.assertEqual((state, found), ("unavailable", set()))
         state, _, _, _ = self.scan({"a.rs": self.BAD}, ["a.rs"], allow_build=True)
         self.assertEqual(state, "unavailable")
 

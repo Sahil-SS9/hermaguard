@@ -100,7 +100,8 @@ LANGUAGE_TOOLS = {
             "builds": True,               # so it runs only with --allow-build
             "install_hint": "rustup component add clippy",
             "build_cmd": lambda files, tmpdir: [
-                "cargo-clippy", "clippy", "--message-format", "json", "--all-targets", "--", "-W", "clippy::all"
+                "cargo-clippy", "clippy", "--message-format", "json", "--all-targets", "--",
+                "-W", "clippy::all", "--cap-lints", "warn"     # a crate that denies warnings is still read to the end
             ],
             "parse": "_parse_cargo",
         },
@@ -595,12 +596,11 @@ def _run_clippy(tool_def: dict, files: list) -> tuple[str | None, list]:
             unread.update(name for names in wanted.values() for name in names)
             continue
         found = _parse_cargo(done.stdout)
-        # A crate may deny its own warnings; everything that compiled was read.
-        # A crash or error level means nothing after it was.
-        if done.returncode and '\"level\":\"error\"' in done.stdout:
-            problems.append("clippy stopped on an error in " + os.path.relpath(root))
+        # Lints are capped at a warning, so any failure means something was not read.
+        if done.returncode:
+            why = (done.stderr.strip().splitlines() or ["no message"])[-1][:200]
+            problems.append(f"clippy did not get through the crate in {os.path.relpath(root)} ({why})")
             unread.update(name for names in wanted.values() for name in names)
-            continue
         top = os.path.dirname(place) or root          # paths are relative to the workspace
         for f in found:
             for name in wanted.get(os.path.realpath(os.path.join(top, f["file"])), []):
