@@ -509,24 +509,28 @@ class LeftOut(str):
     files: frozenset = frozenset()
 
 
-def _go_files_left_out(dirs: list, root: str) -> set:
-    """Files that build tags or their name exclude on this system. gosec skips
-    them without a word."""
+def _go_files_left_out(dirs: list, root: str, wanted) -> set:
+    """Which wanted files Go does not take as part of their package on this
+    system: build tags, or a name that starts with "_" or ".". gosec skips them
+    without a word."""
+    kinds = ("GoFiles", "CgoFiles", "TestGoFiles", "XTestGoFiles")
     try:
-        listed = subprocess.run(["go", "list", "-e", "-json=Dir,IgnoredGoFiles", *dirs], cwd=root,
-                                capture_output=True, text=True, timeout=120).stdout
+        listed = subprocess.run(["go", "list", "-e", "-json=" + ",".join(("Dir", *kinds)), *dirs], cwd=root,
+                                capture_output=True, text=True, timeout=120).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         return set()                      # gosec needs go as well, and says so itself
-    out, at, decoder = set(), 0, json.JSONDecoder()
-    while listed[at:].strip():
+    folders, taken, decoder = set(), set(), json.JSONDecoder()
+    while listed:
         try:
-            package, used = decoder.raw_decode(listed[at:].lstrip())
+            package, used = decoder.raw_decode(listed)
         except ValueError:
             break
-        at += len(listed[at:]) - len(listed[at:].lstrip()) + used
-        if isinstance(package, dict):
-            out |= {os.path.realpath(os.path.join(package.get("Dir", ""), n)) for n in package.get("IgnoredGoFiles") or []}
-    return out
+        listed = listed[used:].lstrip()
+        if isinstance(package, dict) and package.get("Dir"):
+            folder = os.path.realpath(package["Dir"])
+            folders.add(folder)
+            taken.update(os.path.join(folder, name) for kind in kinds for name in package.get(kind) or [])
+    return {real for real in wanted if os.path.dirname(real) in folders and real not in taken}
 
 
 def _run_gosec(tool_def: dict, files: list, tmpdir: str, strict: bool) -> tuple[str | None, list]:
@@ -535,28 +539,31 @@ def _run_gosec(tool_def: dict, files: list, tmpdir: str, strict: bool) -> tuple[
     modules: dict = {}
     for f in files:
         real = os.path.realpath(f)
-        modules.setdefault(_module_root(os.path.dirname(real)), {})[real] = f
-    problems, findings, unbuilt = [], [], {}
+        modules.setdefault(_module_root(os.path.dirname(real)), {}).setdefault(real, []).append(f)
+    problems, findings, unread, unbuilt = [], [], set(), []
     for root, wanted in modules.items():
         dirs = sorted({"./" + os.path.relpath(os.path.dirname(real), root) for real in wanted})
         one = dict(tool_def, build_cmd=lambda _files, tmp, dirs=dirs: tool_def["build_cmd"](
             [*(STRICT_FLAGS["gosec"] if strict else []), *dirs], tmp))
-        err, found = _run_command(one, list(wanted.values()), tmpdir, cwd=root)
-        unbuilt.update({wanted[real]: real for real in _go_files_left_out(dirs, root) & set(wanted)})
+        err, found = _run_command(one, list(wanted), tmpdir, cwd=root)
         if err:
             problems.append(err)
-        findings += [dict(f, file=wanted[os.path.realpath(os.path.join(root, f["file"]))]) for f in found
-                     if os.path.realpath(os.path.join(root, f["file"])) in wanted]
+            unread.update(name for names in wanted.values() for name in names)
+        else:
+            for real in _go_files_left_out(dirs, root, wanted):
+                unbuilt.append(os.path.basename(real))
+                unread.update(wanted[real])
+        for f in found:
+            for name in wanted.get(os.path.realpath(os.path.join(root, f["file"])), []):
+                findings.append(dict(f, file=name))
     if unbuilt:
-        names = sorted(map(os.path.basename, unbuilt.values()))
-        more = f" and {len(names) - 5} more" if len(names) > 5 else ""
-        problem = f"gosec left out {', '.join(names[:5])}{more}: build tags exclude them here"
-        if not problems:
-            err = LeftOut(problem)
-            err.files = frozenset(unbuilt)
-            return err, findings
-        problems.append(problem)
-    return "; ".join(problems) or None, findings
+        more = f" and {len(unbuilt) - 5} more" if len(unbuilt) > 5 else ""
+        problems.append(f"gosec left out {', '.join(sorted(unbuilt)[:5])}{more}: Go does not build them here")
+    if not problems:
+        return None, findings
+    err = LeftOut("; ".join(problems))
+    err.files = frozenset(unread)
+    return err, findings
 
 
 def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False,

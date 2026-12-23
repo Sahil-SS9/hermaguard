@@ -394,6 +394,19 @@ class RealGosec(unittest.TestCase):
                          ("partial", {"a.go": "examined", "b.go": "not_examined"}))
         self.assertIn("b.go", out["stats"]["tools_skipped"][0])
 
+    def test_names_go_ignores_are_not_called_read(self):
+        files = {"go.mod": "module m\n\ngo 1.21\n", "a.go": "package m\n", "_b.go": "package {{\n", ".c.go": "nonsense\n"}
+        state, _, out = self.scan(files, ["a.go", "_b.go", ".c.go"])
+        self.assertEqual((state, [f["path"] for f in out["files"] if f["status"] == "examined"]), ("partial", ["a.go"]))
+
+    def test_a_broken_module_does_not_hide_that_another_was_read(self):
+        files = {"ok/go.mod": "module ok\n\ngo 1.21\n", "ok/a.go": self.run_file("ok", "Do"),
+                 "bad/go.mod": "module bad\n\ngo 1.21\n", "bad/b.go": "package bad\n\nfunc {\n"}
+        state, found, out = self.scan(files, ["ok/a.go", "bad/b.go"])
+        self.assertEqual((state, [f["path"] for f in out["files"] if f["status"] == "examined"], out["stats"]["tools_run"]),
+                         ("partial", ["ok/a.go"], ["gosec"]))
+        self.assertTrue(found)
+
     def test_suppressed_findings_show_in_a_strict_scan(self):
         files = {"go.mod": "module m\n\ngo 1.21\n", "main.go": self.run_file(tail=" // #nosec")}
         text = files["main.go"].replace("\t_ = exec", "\t// #nosec\n\t_ = exec")
