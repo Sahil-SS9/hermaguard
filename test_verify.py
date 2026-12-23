@@ -834,6 +834,27 @@ class TestIsolation(unittest.TestCase):
         ev = self.run_poc("print('fine')\n", expect_fail=True, allow_read=["/no/such/folder"], require_isolation=True)
         self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
 
+    def test_python_reached_through_links_in_a_venv(self):
+        self.needs_isolation()
+        import venv
+        with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as d:
+            link = os.path.join(d, "launchers", "python3")
+            os.mkdir(os.path.dirname(link))
+            real = Path(os.path.realpath(sys.executable))
+            os.symlink(real.parent.parent, os.path.join(d, "current"))        # a linked folder on the way
+            os.symlink(os.path.join("..", "current", real.parent.name, real.name), link)
+            venv.create(os.path.join(d, "env"), symlinks=True, with_pip=False)
+            python = os.path.join(d, "env", "bin", "python")
+            os.unlink(python)
+            os.symlink(link, python)
+            poc = _write(d, "poc.py", "import sys\nprint('venv' if sys.prefix != sys.base_prefix else 'lost')\n")
+            for launcher in (python, link):
+                with self.subTest(launcher=launcher):
+                    done = subprocess.run([launcher, V.__file__, "--poc", poc, "--expect-output", "venv|lost",
+                                           "--require-isolation"], capture_output=True, text=True)
+                    self.assertIn("verdict: VERIFIED", done.stdout, done.stderr)
+                    self.assertIn("stdout: " + ("venv" if launcher == python else "lost"), done.stdout)
+
     def test_processes_left_behind_are_stopped(self):
         self.needs_isolation()
         token = f"hg-left-{os.getpid()}"

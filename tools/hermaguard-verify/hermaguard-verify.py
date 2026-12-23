@@ -216,12 +216,22 @@ def _sandbox_limits(nproc_limit=None, cap_memory=True):
         resource.setrlimit(resource.RLIMIT_NPROC, (nproc_limit, nproc_limit))
 
 
-def _python() -> str:
-    """This Python, by a path that also exists in the sandbox: a launcher link
-    kept elsewhere, such as ~/.local/bin, is followed. One in a venv is not,
-    because its place is what selects the venv."""
-    inside = os.path.abspath(sys.executable).startswith(os.path.abspath(sys.prefix).rstrip(os.sep) + os.sep)
-    return sys.executable if inside else os.path.realpath(sys.executable)
+def _links_on(path):
+    """[(link, target)] for every file or folder link met on the way to path."""
+    found, here, rest = [], "/", path.split("/")
+    while rest and len(found) < 40:              # the kernel's own limit
+        name = rest.pop(0)
+        if name == "..":
+            here = os.path.dirname(here)
+        elif name not in ("", "."):
+            step = os.path.join(here, name)
+            if os.path.islink(step):
+                target = os.readlink(step)
+                found.append((step, target))
+                here, rest = "/" if target.startswith("/") else here, target.split("/") + rest
+            else:
+                here = step
+    return found
 
 
 def _isolation(tmpdir, allow_read=()):
@@ -242,17 +252,23 @@ def _isolation(tmpdir, allow_read=()):
                  "nsswitch.conf", "hosts"):
         box += ["--ro-bind-try", f"/etc/{name}", f"/etc/{name}"]
     real = os.path.realpath
-    python = {sys.prefix, sys.base_prefix, real(sys.prefix), real(sys.base_prefix),
+    python = {os.path.abspath(sys.prefix), os.path.abspath(sys.base_prefix), real(sys.prefix), real(sys.base_prefix),
               os.path.dirname(os.path.dirname(real(sys.executable)))}
     for path in sorted(python | {real(p) for p in allow_read}):
         if path != "/usr" and not path.startswith("/usr/"):
             box += ["--ro-bind", path, path]
+    # The way to Python can pass through links kept elsewhere: a venv made by
+    # ~/.local/bin/python3 points there. Recreate those links, nothing else.
+    shown = ["/usr", "/bin", "/sbin", "/lib", "/lib64", *python]
+    for link, target in _links_on(os.path.abspath(sys.executable)):
+        if not any((link + "/").startswith(root.rstrip("/") + "/") for root in shown):
+            box += ["--symlink", target, link]
     # last, so nothing above can cover it
     box += ["--bind", tmpdir, tmpdir, "--chdir", tmpdir, "--"]
     try:
         # With the real arguments: a sandbox that cannot start must not look
         # like a PoC that failed.
-        trial = subprocess.run([*box, _python(), "-S", "-c", ""], capture_output=True, text=True, timeout=20)
+        trial = subprocess.run([*box, sys.executable, "-S", "-c", ""], capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, f"none: bubblewrap did not start ({e.__class__.__name__})"
     if trial.returncode:
@@ -568,7 +584,7 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line, 
             # The environment is built here, not inherited, and -s keeps out user
             # site-packages. Pass the sandbox dir explicitly so `import app`
             # resolves to the STAGED copy, never the repo original.
-            cmd = [*(box or []), _python() if box else sys.executable, "-s", "-c",
+            cmd = [*(box or []), sys.executable, "-s", "-c",
                    f"import sys; sys.path.insert(0, {tmpdir!r}); exec(open({staged_poc!r}).read())"]
             kwargs = dict(cwd=tmpdir, env=env, capture_output=True, text=True, errors="replace", timeout=timeout)
             if _POSIX:
