@@ -61,6 +61,13 @@ def test_files(repo, base, head, extra=()):
     return kept, deleted
 
 
+def safe_name(name, windows=os.name == "nt"):
+    """Whether a path from a git tree stays inside the folder it is written to."""
+    if windows and re.search(r'[\\:]', name):         # separators and drives there
+        return False
+    return not any(part.rstrip(". ") == "" or part.lower() == ".git" for part in name.split("/"))
+
+
 def export(repo, revision, into):
     """Write one revision's files exactly as committed. Not `git archive`, which
     leaves out or rewrites some, and not a checkout, which can run filters named
@@ -70,30 +77,35 @@ def export(repo, revision, into):
         if row:
             meta, name = row.split(b"\t", 1)
             mode, kind, sha = meta.split(b" ")
-            if any(part in (b"", b".", b"..", b".git") for part in name.split(b"/")):
+            name = os.fsdecode(name)
+            if not safe_name(name):
                 raise ValueError(f"refusing the path {name!r}")
             if kind == b"blob":            # a submodule has no content here
-                entries.append((mode, sha, os.path.join(into, os.fsdecode(name))))
-    done = subprocess.run(["git", "cat-file", "--batch"], cwd=repo, input=b"".join(sha + b"\n" for _, sha, _ in entries),
-                          capture_output=True)
-    if done.returncode:
-        raise ValueError(f"git cat-file failed: {done.stderr.decode('utf-8', 'replace').strip()[:200]}")
+                entries.append((mode, sha, os.path.join(into, name)))
+    entries.sort(key=lambda e: e[0] == b"120000")      # links last, so no file is written through one
     os.mkdir(into)
-    data, at, links = done.stdout, 0, []
-    for mode, sha, path in entries:
-        end = data.index(b"\n", at)
-        size = int(data[at:end].split(b" ")[2])
-        content, at = data[end + 1:end + 1 + size], end + size + 2
-        if mode == b"120000":
-            links.append((content, path))
-            continue
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as fh:
-            fh.write(content)
-        os.chmod(path, 0o755 if mode == b"100755" else 0o644)
-    for content, path in links:            # last, so no file is written through one
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        os.symlink(os.fsdecode(content), path)
+    with subprocess.Popen(["git", "cat-file", "--batch"], cwd=repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as reader:
+        for mode, sha, path in entries:                # one at a time: a repository can be larger than memory
+            reader.stdin.write(sha + b"\n")
+            reader.stdin.flush()
+            header = reader.stdout.readline().split(b" ")
+            if len(header) != 3:
+                raise ValueError(f"git cannot read {path}")
+            left = int(header[2])
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if mode == b"120000":
+                os.symlink(os.fsdecode(reader.stdout.read(left)), path)
+            else:
+                with open(path, "wb") as fh:
+                    while left:
+                        piece = reader.stdout.read(min(left, 1 << 20))
+                        if not piece:
+                            raise ValueError(f"git stopped while reading {path}")
+                        fh.write(piece)
+                        left -= len(piece)
+                os.chmod(path, 0o755 if mode == b"100755" else 0o644)
+            reader.stdout.read(1)
+        reader.stdin.close()
 
 
 def overlay(source, names, folder):

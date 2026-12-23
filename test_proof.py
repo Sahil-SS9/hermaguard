@@ -189,6 +189,13 @@ class CountingTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(PROOF.count_ran(text), ran)
 
+    def test_paths_that_leave_the_folder_are_refused(self):
+        for name, windows, safe in (("a/b.py", True, True), ("..\\..\\victim.txt", True, False), ("C:x", True, False),
+                                    ("a/.. /b", True, False), ("a/../b", False, False), (".git/hooks/x", False, False),
+                                    ("a//b", False, False), ("odd\\name", False, True), ("..a/b..", False, True)):
+            with self.subTest(name=name, windows=windows):
+                self.assertEqual(PROOF.safe_name(name, windows), safe)
+
     def test_which_files_are_tests(self):
         for name, is_test in (("tests/a.py", True), ("test_a.py", True), ("pkg/a_test.go", True), ("src/a.test.ts", True),
                               ("src/a.spec.js", True), ("conftest.py", True), ("src/PayTest.java", True), ("src/latest.py", False),
