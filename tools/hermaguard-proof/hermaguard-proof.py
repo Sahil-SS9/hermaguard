@@ -62,18 +62,22 @@ def test_files(repo, base, head, extra=()):
 
 
 def export(repo, revision, into):
-    """A plain copy of one revision, without its history."""
-    archive = Path(into).parent / f"{Path(into).name}.tar"
-    archive.write_bytes(git(repo, "archive", "--format=tar", revision, binary=True))
+    """A plain copy of one revision, without its history. Not `git archive`: that
+    leaves out or rewrites files marked export-ignore and export-subst."""
     Path(into).mkdir()
-    shutil.unpack_archive(str(archive), into, "tar", **({"filter": "tar"} if sys.version_info >= (3, 12) else {}))
-    archive.unlink()
+    env = dict(os.environ, GIT_INDEX_FILE=os.path.join(os.path.dirname(into), "index"))
+    for args in (["read-tree", revision], ["checkout-index", "-q", "-a", f"--prefix={into}/"]):
+        done = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=repo, env=env, capture_output=True)
+        if done.returncode:
+            raise ValueError(f"git {args[0]} failed: {done.stderr.decode('utf-8', 'replace').strip()[:200]}")
 
 
-def overlay(repo, revision, names, folder):
-    """Put the named files of a revision into `folder`, never through a link."""
+def overlay(source, names, folder):
+    """Copy the named files from one tree into another, never through a link."""
     for name in names:
-        at = Path(folder)
+        new, at = Path(source, name), Path(folder)
+        if not (new.is_symlink() or new.is_file()):
+            continue                       # a submodule has no content here
         for part in Path(name).parts[:-1]:
             at = at / part
             if at.is_symlink() or at.is_file():     # a folder in the new code, so it replaces this
@@ -84,23 +88,17 @@ def overlay(repo, revision, names, folder):
             shutil.rmtree(target)
         elif target.is_symlink() or target.exists():
             target.unlink()
-        mode, _, rest = git(repo, "ls-tree", "-z", revision, "--", f":(literal){name}").partition(" ")
-        kind, sha = rest.split("\t")[0].split(" ")
-        if kind != "blob":
-            continue                       # a submodule has no content here
-        content = git(repo, "cat-file", "blob", sha, binary=True)
-        if mode == "120000":
-            os.symlink(os.fsdecode(content), target)
-        else:
-            target.write_bytes(content)
-            target.chmod(0o755 if mode == "100755" else 0o644)
+        shutil.copy2(new, target, follow_symlinks=False)
 
 
 def stop_group(proc):
     """Stop the run and everything it started."""
     try:
-        os.killpg(proc.pid, signal.SIGKILL) if os.name == "posix" else proc.kill()
-    except (ProcessLookupError, PermissionError):
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        elif proc.poll() is None:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+    except OSError:
         pass
     proc.wait()
     for stream in (proc.stdout, proc.stderr):
@@ -198,7 +196,10 @@ def prove(repo, base, head, command, timeout=600, allow_read=(), require_isolati
             export(repo, revision, folder)
             os.mkdir(home)
             if name == "old":
-                overlay(repo, head, kept, folder)
+                with tempfile.TemporaryDirectory(prefix="hermaguard-proof-") as other:
+                    source = os.path.join(other, "code")
+                    export(repo, head, source)
+                    overlay(source, kept, folder)
             box, how = isolation(work, folder, allow_read)
             out["isolated"], out["isolation"] = box is not None, how
             if box is None and require_isolation:

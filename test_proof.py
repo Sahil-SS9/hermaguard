@@ -101,6 +101,12 @@ class Proof(unittest.TestCase):
         self.assertEqual((out["verdict"], out["isolated"]), ("FAILS", True))
         self.assertIn("FileNotFoundError", out["new"]["output"])
 
+    def test_files_marked_for_export_are_the_same_in_both_runs(self):
+        test = HEAD + "    def test_mark(self):\n        self.assertEqual(open('tests/mark.txt').read(), '$Format:%H$')\n"
+        files = {"tests/mark.txt": "$Format:%H$", "tests/test_pay.py": test,
+                 ".gitattributes": "tests/mark.txt export-subst\ntests/test_pay.py export-ignore\n"}
+        self.assertEqual(self.prove(files)["verdict"], "NOT_PROVEN")
+
     def test_a_linked_folder_is_replaced_not_followed(self):
         outside = Path(self.tmp.name, "host")
         outside.mkdir()
