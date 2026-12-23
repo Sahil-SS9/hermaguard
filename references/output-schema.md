@@ -108,7 +108,8 @@ The consolidator writes this alongside the markdown report:
       "exploit_poc": "",
       "source_prescan": true,
       "prescan_tool": "bandit",
-      "prescan_rule": "B301"
+      "prescan_rule": "B301",
+      "code_sha": "3f2a9c1be07d4456"
     }
   ],
   "blast_radius": {

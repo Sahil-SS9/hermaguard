@@ -209,6 +209,93 @@ class TestRulesStayInTheirFile(unittest.TestCase):
         self.assertEqual(self.kept_files([{"pattern": "assert", "file_scope": "a.py"}], files),
                          ["src/tests/b.py", "mytests/c.py"])
 
+    def scan(self, text, rules=None):
+        """The real pre-scan on a.py, with one scanner standing in for bandit."""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.py")
+            Path(path).write_text(text)
+            lines = text.split("\n")
+            at = next(n for n, line in enumerate(lines, 1) if "run(" in line)
+            end = next(n for n in range(at, len(lines) + 1) if ")" in lines[n - 1])
+            found = [{"tool": "bandit", "rule_id": "B602", "severity": "HIGH", "file": path, "line": at,
+                      "start_line": at, "end_line": end, "message": self.MESSAGE, "category": "security"}]
+            rules_path = os.path.join(d, "rules.yaml")
+            if rules:
+                Path(rules_path).write_text(rules)
+            with mock.patch.object(PRES, "find_tool", return_value="/x"), \
+                    mock.patch.object(PRES, "run_tool", side_effect=lambda *a, **k: (None, [dict(f) for f in found])):
+                return PRES.run_prescan([path], restrict_tools=["bandit"], rules_path=rules_path if rules else os.devnull)
+
+    def test_a_dismissal_ends_when_the_code_changes(self):
+        code = "x = 1\nrun(\n    'ls',\n)\n"
+        sha = self.scan(code)["findings"][0]["code_sha"]
+        self.assertRegex(sha, r"^[0-9a-f]{16}$")
+        rule = f'- rule_id: R1\n  pattern: "assert"\n  file_scope: "a.py"\n  code_sha: "{sha}"\n'
+        for label, text, hidden in (("same code", code, 1), ("moved down the file", "\n\ny = 2\n" + code, 1),
+                                    ("only re-indented", "if x:\n    run(\n        'ls',\n    )\n", 1),
+                                    ("an argument changed", code.replace("'ls'", "input()"), 0),
+                                    ("an argument added", code.replace("'ls',", "'ls',\n    user,"), 0)):
+            with self.subTest(label):
+                stats = self.scan(text, rule)["stats"]
+                self.assertEqual((stats["suppressed_findings"], stats["total_findings"]), (hidden, 1 - hidden))
+
+    def test_a_rule_without_a_fingerprint_still_applies_and_is_counted(self):
+        out = self.scan("run('ls')\n", '- rule_id: R1\n  pattern: "assert"\n  file_scope: "a.py"\n')["stats"]
+        self.assertEqual((out["suppressed_findings"], out["suppression_rules_without_code"]), (1, 1))
+
+    def test_dismissing_to_compiled_rule_to_scan_keeps_the_fingerprint(self):
+        code = "run('ls')\n"
+        sha = self.scan(code)["findings"][0]["code_sha"]
+        with tempfile.TemporaryDirectory() as d:
+            db, out = os.path.join(d, "fb.db"), os.path.join(d, "rules.yaml")
+            with mock.patch.dict(os.environ, {"HERMAGUARD_FEEDBACK_DB": db}):
+                server = _load_module("fb_code", "mcp/hermaguard-feedback/server.py")
+                compiler = _load_module("cr_code", "tools/hermaguard-compile-rules/hermaguard-compile-rules.py")
+            conn = server.get_db()
+            for run, sent in (("r1", sha), ("r2", sha), ("r3", "0" * 16), ("r4", sha)):
+                server.tool_record_findings(conn, {"run_id": run, "findings_json": json.dumps({"findings": [
+                    {"id": "F1", "severity": "HIGH", "source_agent": "prescan", "file": "a.py", "line_range": "1",
+                     "trigger_condition": self.MESSAGE, "code_sha": sent}]})})
+                server.tool_accept_finding(conn, {"finding_id": "F1", "run_id": run, "action": "dismissed-false-positive"})
+                # two dismissals of this code and one of other code are not three of this code
+                self.assertEqual(len(server.tool_get_suppression_rules(conn)), int(run == "r4"), run)
+            self.assertEqual(server.tool_get_suppression_rules(conn)[0]["code_sha"], sha)
+            conn.close()
+            with mock.patch.object(sys, "argv", ["compile", "--output", out]):
+                compiler.main()
+            text = Path(out).read_text()
+        self.assertEqual(self.scan(code, text)["stats"]["suppressed_findings"], 1)
+        self.assertEqual(self.scan("run(input())\n", text)["stats"]["suppressed_findings"], 0)
+
+    def test_recording_changed_code_again_drops_the_dismissal(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.dict(os.environ, {"HERMAGUARD_FEEDBACK_DB": os.path.join(d, "fb.db")}):
+                server = _load_module("fb_again", "mcp/hermaguard-feedback/server.py")
+            conn = server.get_db()
+            for sent, status in (("a" * 16, "open"), ("a" * 16, "dismissed-false-positive"), ("b" * 16, "open")):
+                server.tool_record_findings(conn, {"run_id": "r1", "findings_json": json.dumps({"findings": [
+                    {"id": "F1", "file": "a.py", "trigger_condition": "t", "code_sha": sent}]})})
+                self.assertEqual(conn.execute("SELECT status FROM findings").fetchone()[0], status)
+                server.tool_accept_finding(conn, {"finding_id": "F1", "action": "dismissed-false-positive"})
+            conn.close()
+
+    def test_databases_from_before_fingerprints_still_work(self):
+        with tempfile.TemporaryDirectory() as d:
+            db, out = os.path.join(d, "fb.db"), os.path.join(d, "rules.yaml")
+            conn = sqlite3.connect(db)
+            conn.execute("CREATE TABLE findings (finding_id TEXT PRIMARY KEY, run_id TEXT, source_agent TEXT, "
+                         "file_path TEXT, trigger_condition TEXT, status TEXT)")
+            for i in range(3):
+                conn.execute("INSERT INTO findings VALUES (?,?,?,?,?,?)",
+                             (f"F{i}", f"r{i}", "prescan", "a.py", self.MESSAGE, "dismissed-false-positive"))
+            conn.commit()
+            conn.close()
+            with mock.patch.dict(os.environ, {"HERMAGUARD_FEEDBACK_DB": db}):
+                compiler = _load_module("cr_old", "tools/hermaguard-compile-rules/hermaguard-compile-rules.py")
+            with mock.patch.object(sys, "argv", ["compile", "--output", out]):
+                compiler.main()
+            self.assertEqual([r.get("code_sha") for r in PRES.load_suppression_rules(out)[0]], [None])
+
     def test_compiled_rules_keep_the_file_they_were_dismissed_in(self):
         with tempfile.TemporaryDirectory() as d:
             db, out = os.path.join(d, "fb.db"), os.path.join(d, "rules.yaml")

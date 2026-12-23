@@ -102,10 +102,12 @@ def get_db():
 
 def _ensure_columns(conn):
     """Add columns introduced after a database was first created."""
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(suppression_rules_cache)")}
-    if "file_scope" not in columns:
-        conn.execute("ALTER TABLE suppression_rules_cache ADD COLUMN file_scope TEXT")
-        conn.commit()
+    for table, column in (("suppression_rules_cache", "file_scope"), ("suppression_rules_cache", "code_sha"),
+                          ("findings", "code_sha")):
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if columns and column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+            conn.commit()
 
 
 # ── MCP Protocol (stdio JSON-RPC) ───────────────────────────────────────────
@@ -226,7 +228,8 @@ def tool_list_tools(conn):
         },
         {
             "name": "get_suppression_rules",
-            "description": "Get patterns that have been repeatedly dismissed as false positives. Agents should skip these.",
+            "description": "Get patterns that have been repeatedly dismissed as false positives. Skip one only when the change "
+                           "does not touch the code it was about.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -257,6 +260,7 @@ def tool_list_tools(conn):
 
 
 def tool_record_findings(conn, args):
+    _ensure_columns(conn)
     run_id = args["run_id"]
     findings_json_str = args["findings_json"]
 
@@ -316,8 +320,8 @@ def tool_record_findings(conn, args):
             """INSERT INTO findings
                (finding_id, run_id, severity, source_agent, cross_agent_agreement,
                 file_path, line_range, trigger_condition, consequence, recommendation,
-                source_prescan, prescan_tool, prescan_rule, status)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
+                source_prescan, prescan_tool, prescan_rule, code_sha, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')
                ON CONFLICT(finding_id) DO UPDATE SET
                  severity = excluded.severity, source_agent = excluded.source_agent,
                  cross_agent_agreement = excluded.cross_agent_agreement,
@@ -326,8 +330,10 @@ def tool_record_findings(conn, args):
                  prescan_tool = excluded.prescan_tool, prescan_rule = excluded.prescan_rule,
                  status = CASE WHEN findings.trigger_condition IS excluded.trigger_condition
                                 AND findings.file_path IS excluded.file_path
+                                AND COALESCE(findings.code_sha, '') = excluded.code_sha
                                THEN findings.status ELSE 'open' END,
-                 file_path = excluded.file_path, trigger_condition = excluded.trigger_condition""",
+                 file_path = excluded.file_path, trigger_condition = excluded.trigger_condition,
+                 code_sha = excluded.code_sha""",
             (
                 fid, run_id,
                 f.get("severity", "UNKNOWN"),
@@ -341,6 +347,7 @@ def tool_record_findings(conn, args):
                 1 if f.get("source_prescan") else 0,
                 f.get("prescan_tool", ""),
                 f.get("prescan_rule", ""),
+                str(f.get("code_sha") or ""),
             ),
         )
 
@@ -349,6 +356,7 @@ def tool_record_findings(conn, args):
 
 
 def tool_accept_finding(conn, args):
+    _ensure_columns(conn)
     requested = args["finding_id"]
     action = args["action"]
     note = args.get("note", "")
@@ -378,26 +386,27 @@ def tool_accept_finding(conn, args):
 
     # If dismissed as false positive, check if pattern should become a suppression rule
     if action == "dismissed-false-positive":
-        row = conn.execute("SELECT file_path, trigger_condition, source_agent FROM findings WHERE finding_id = ?", (fid,)).fetchone()
+        row = conn.execute("SELECT file_path, trigger_condition, source_agent, code_sha FROM findings WHERE finding_id = ?", (fid,)).fetchone()
         # A rule belongs to one file, so a finding without a file makes none.
         if row and row["file_path"]:
             # Count runs, not clicks or findings: one review that dismisses the
             # same warning in several places is still one judgement.
-            key = (row["source_agent"], row["trigger_condition"], row["file_path"])
+            # They must also be about the same code, where that is known.
+            code = row["code_sha"] or ""
+            key = (row["source_agent"], row["trigger_condition"], row["file_path"], code)
             count = conn.execute(
                 "SELECT COUNT(DISTINCT run_id) FROM findings WHERE source_agent = ? AND trigger_condition = ? "
-                "AND file_path = ? AND status = 'dismissed-false-positive'", key,
+                "AND file_path = ? AND COALESCE(code_sha, '') = ? AND status = 'dismissed-false-positive'", key,
             ).fetchone()[0]
 
             if count >= 3:
-                _ensure_columns(conn)
-                rule_id = "suppress-" + hashlib.sha256("\0".join(key).encode()).hexdigest()[:12]
+                rule_id = "suppress-" + hashlib.sha256("\0".join(key if code else key[:3]).encode()).hexdigest()[:12]
                 conn.execute(
                     """INSERT OR REPLACE INTO suppression_rules_cache
-                       (rule_id, pattern, reason, created_at, dismissals, file_scope)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
+                       (rule_id, pattern, reason, created_at, dismissals, file_scope, code_sha)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
                     (rule_id, f"{row['source_agent']}:{row['trigger_condition'][:80]}",
-                     f"Dismissed as false positive in {count} runs", now, count, row["file_path"]),
+                     f"Dismissed as false positive in {count} runs", now, count, row["file_path"], code),
                 )
 
     conn.commit()
@@ -474,12 +483,12 @@ def tool_query_agent_precision(conn, args):
 def tool_get_suppression_rules(conn, args=None):
     _ensure_columns(conn)
     rows = conn.execute(
-        "SELECT rule_id, pattern, reason, dismissals, file_scope FROM suppression_rules_cache "
+        "SELECT rule_id, pattern, reason, dismissals, file_scope, code_sha FROM suppression_rules_cache "
         "ORDER BY dismissals DESC"
     ).fetchall()
     return [
         {"rule_id": r["rule_id"], "pattern": r["pattern"], "reason": r["reason"],
-         "dismissals": r["dismissals"], "file_scope": r["file_scope"]}
+         "dismissals": r["dismissals"], "file_scope": r["file_scope"], "code_sha": r["code_sha"]}
         for r in rows
     ]
 

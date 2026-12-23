@@ -147,7 +147,7 @@ hermaguard-prescan --files <changed-files-list> --output /tmp/hermaguard/prescan
 - For many files use `--files-from <path>` (one per line), not a
   space-separated list.
 
-**The loop is closed:** dismiss the same warning in the same file in three runs (feedback MCP `accept_finding`) → `hermaguard-compile-rules` compiles it into a suppression rule scoped to that file → the pre-scan applies that rule on every future run. Learned noise stays suppressed; the stats block reports `suppression_rules_applied` and `suppressed_findings` so suppression is always visible, never silent.
+**The loop is closed:** dismiss the same warning in the same file in three runs (feedback MCP `accept_finding`) → `hermaguard-compile-rules` compiles it into a suppression rule scoped to that file → the pre-scan applies that rule while the flagged code stays the same. Copy each pre-scan finding's `code_sha` into the report unchanged: it is what ties the dismissal to the code. A rule without one (an older report, or an agent's own finding) keeps hiding the warning after the code changes; `suppression_rules_without_code` counts them. Learned noise stays suppressed; the stats block reports `suppression_rules_applied` and `suppressed_findings` so suppression is always visible, never silent.
 
 ### Phase 0c: Coverage Ledger
 
@@ -609,7 +609,7 @@ Output a structured markdown report AND (if `--json` flag was passed) a JSON fil
 **No fixes were applied by this review.** Findings to be picked up by a coding agent as separate tasks.
 ```
 
-**JSON output schema:** six top-level keys — `meta` (timestamp, scope, diff_ref, version, prescan stats), `summary` (total + per-severity counts), `findings[]` (id, severity, source_agent, cross_agent_agreement, file, line_range, trigger_condition, consequence, recommendation, exploit_poc, classes, source_prescan + prescan_tool/prescan_rule when applicable), `blast_radius` (callers, downstream, config_affected, revert_safety), `coverage[]` (class_id, status, reason, observation, backed_by — the accountability ledger), top-level `report_version`, `revision` and `observations[]` (the evidence clean rows cite), and `verdict` (overall_risk + recommended_actions buckets). Full worked example in `references/output-schema.md`. Feedback MCP `record_findings` consumes this shape verbatim.
+**JSON output schema:** six top-level keys — `meta` (timestamp, scope, diff_ref, version, prescan stats), `summary` (total + per-severity counts), `findings[]` (id, severity, source_agent, cross_agent_agreement, file, line_range, trigger_condition, consequence, recommendation, exploit_poc, classes, source_prescan + prescan_tool/prescan_rule/code_sha when applicable), `blast_radius` (callers, downstream, config_affected, revert_safety), `coverage[]` (class_id, status, reason, observation, backed_by — the accountability ledger), top-level `report_version`, `revision` and `observations[]` (the evidence clean rows cite), and `verdict` (overall_risk + recommended_actions buckets). Full worked example in `references/output-schema.md`. Feedback MCP `record_findings` consumes this shape verbatim.
 
 ---
 
@@ -636,7 +636,7 @@ CRITICAL findings should be logged to `#governance` — they're system-level ris
 ### With Feedback MCP Server
 If the `hermaguard-feedback` MCP server is available, record findings and query suppression rules:
 - After report generation: call `record_findings` to store all findings for precision tracking
-- Before Agent 1 dispatch: call `get_suppression_rules` to load patterns that have been repeatedly dismissed
+- Before Agent 1 dispatch: call `get_suppression_rules` to load patterns that have been repeatedly dismissed; still check one when the change touches the code it was about
 - Tool args are schema-validated server-side (invalid params → -32602). The
   server is stdio JSON-RPC, stdlib-only, zero pip deps; run
   `python3 mcp/hermaguard-feedback/server.py` (DB at `$HERMAGUARD_FEEDBACK_DB`
