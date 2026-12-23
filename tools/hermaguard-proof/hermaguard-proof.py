@@ -62,14 +62,38 @@ def test_files(repo, base, head, extra=()):
 
 
 def export(repo, revision, into):
-    """A plain copy of one revision, without its history. Not `git archive`: that
-    leaves out or rewrites files marked export-ignore and export-subst."""
-    Path(into).mkdir()
-    env = dict(os.environ, GIT_INDEX_FILE=os.path.join(os.path.dirname(into), "index"))
-    for args in (["read-tree", revision], ["checkout-index", "-q", "-a", f"--prefix={into}/"]):
-        done = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=repo, env=env, capture_output=True)
-        if done.returncode:
-            raise ValueError(f"git {args[0]} failed: {done.stderr.decode('utf-8', 'replace').strip()[:200]}")
+    """Write one revision's files exactly as committed. Not `git archive`, which
+    leaves out or rewrites some, and not a checkout, which can run filters named
+    by the repository's settings outside the isolation."""
+    entries = []
+    for row in git(repo, "ls-tree", "-r", "-z", "--full-tree", revision, binary=True).split(b"\0"):
+        if row:
+            meta, name = row.split(b"\t", 1)
+            mode, kind, sha = meta.split(b" ")
+            if any(part in (b"", b".", b"..", b".git") for part in name.split(b"/")):
+                raise ValueError(f"refusing the path {name!r}")
+            if kind == b"blob":            # a submodule has no content here
+                entries.append((mode, sha, os.path.join(into, os.fsdecode(name))))
+    done = subprocess.run(["git", "cat-file", "--batch"], cwd=repo, input=b"".join(sha + b"\n" for _, sha, _ in entries),
+                          capture_output=True)
+    if done.returncode:
+        raise ValueError(f"git cat-file failed: {done.stderr.decode('utf-8', 'replace').strip()[:200]}")
+    os.mkdir(into)
+    data, at, links = done.stdout, 0, []
+    for mode, sha, path in entries:
+        end = data.index(b"\n", at)
+        size = int(data[at:end].split(b" ")[2])
+        content, at = data[end + 1:end + 1 + size], end + size + 2
+        if mode == b"120000":
+            links.append((content, path))
+            continue
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(content)
+        os.chmod(path, 0o755 if mode == b"100755" else 0o644)
+    for content, path in links:            # last, so no file is written through one
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(os.fsdecode(content), path)
 
 
 def overlay(source, names, folder):

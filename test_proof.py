@@ -107,6 +107,22 @@ class Proof(unittest.TestCase):
                  ".gitattributes": "tests/mark.txt export-subst\ntests/test_pay.py export-ignore\n"}
         self.assertEqual(self.prove(files)["verdict"], "NOT_PROVEN")
 
+    def test_nothing_from_the_repository_runs_outside_the_isolation(self):
+        mark = Path(self.tmp.name, "ran")
+        self.git("config", "filter.x.smudge", f"touch {mark}; cat")
+        self.git("config", "filter.x.clean", "cat")
+        out = self.prove({"pay.py": NEW, "tests/test_pay.py": GOOD, ".gitattributes": "*.py filter=x\n"})
+        self.assertEqual((out["verdict"], mark.exists()), ("PROVEN", False))
+
+    def test_modes_links_and_odd_names_survive(self):
+        test = HEAD + ("    def test_tree(self):\n        import os\n        self.assertTrue(os.access('run.sh', os.X_OK))\n"
+                       "        self.assertEqual(os.readlink('link'), 'pay.py')\n        self.assertEqual(open('b\\u00e9 c.txt', 'rb').read(), b'a\\r\\n')\n")
+        (self.repo / "run.sh").write_text("#!/bin/sh\n")
+        (self.repo / "run.sh").chmod(0o755)
+        (self.repo / "link").symlink_to("pay.py")
+        (self.repo / "b\u00e9 c.txt").write_bytes(b"a\r\n")
+        self.assertEqual(self.prove({"tests/test_pay.py": test})["verdict"], "NOT_PROVEN")
+
     def test_a_linked_folder_is_replaced_not_followed(self):
         outside = Path(self.tmp.name, "host")
         outside.mkdir()
