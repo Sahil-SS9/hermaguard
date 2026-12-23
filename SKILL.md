@@ -225,6 +225,31 @@ If the tool returns findings, load the JSON and inject as context into agents 1 
 
 Skip pre-scan with `--no-prescan` flag.
 
+### Phase 0e: The rule, and where else it must hold (every mode, before dispatch)
+
+Reviews miss most in code the change does not touch. Do this yourself first.
+
+1. **Write each rule the change adds, restores or relies on, in one sentence.**
+   Read it off the diff, not off the description: "a write for X is refused
+   once Y", "value Z is checked before it is used", "this name is imported from
+   its new home".
+2. **List every other place that rule must hold.** Search the whole repository
+   for the other places that write the same table, field or file; take the same
+   input or read the same stored value; call the same function or use the same
+   import; and the other ways in (HTTP, CLI, batch, background job, retry,
+   confirming something saved earlier). Search by what the code does, not only
+   by the names in the diff.
+3. **Open each place and mark it** `holds`, `missing` or `not applicable`, with
+   file and line. A `missing` place is a finding even though the change never
+   touched it: the change says the fault is fixed and it can still happen. "Out
+   of scope", "it was like that before" and a comment that accepts it are
+   reasons to grade it, not to leave it out.
+4. **Give the list to every agent** and put it in the report as `sweep`: rule,
+   searches run, places and marks. Places you did not open are `not checked`.
+
+Repeat steps 2 and 3 for every finding you confirm later: the same mistake is
+often made more than once.
+
 ### Phase 1: Parallel Dispatch (Batch Mode)
 
 **Progress visibility (required):** `delegate_task` blocks until all agents return — typically 2–5 minutes with no intermediate output. Never leave the user staring at silence. Immediately before dispatching, print a status block so the wait is expected:
@@ -440,6 +465,7 @@ Context: Changed files (sanitised copies, as for Agent 2) PLUS grep/rg for all c
 
 **Method:**
 0. Check each before/after behaviour claimed by the commit message against the real request path (middleware, router, caller), and trace each new entry point to a live caller. A test that calls a bare handler shows what the handler does, not what users see.
+0b. Take the `sweep` list from Phase 0e. Look for places it missed, open the ones not checked, and challenge each `holds`.
 1. For each changed function/class/export, find ALL callers:
    ```bash
    rg -n "functionName|ClassName|exportName" --type-add 'code:*.{ts,tsx,js,py,go,rs,java}' --type code
@@ -486,6 +512,23 @@ Context: Changed files (sanitised copies, as for Agent 2) PLUS grep/rg for all c
 ```
 
 ---
+
+### Phase 1b: Prove the tests
+
+A test added with a fix is only worth something if it fails without the fix.
+When the change adds or edits tests and you can run them, run:
+
+```bash
+hermaguard-proof --repo . --base <base> --head <head> --require-isolation -- <test command for those files>
+```
+
+It runs the changed tests on the old code and on the new code. `NOT_PROVEN` and
+`DID_NOT_RUN` are findings about the test: say what could break unnoticed. For
+`PROVEN`, read the old code's output: failing because a new function is missing
+is weaker than failing on the wrong answer. Pass `--allow-read` for a compiler or
+library outside `/usr`. Then read every skip or condition on the tests: list the
+supported versions or platforms, and check the tests run on at least the ones the
+change is about. If you could not run it, say so under `not_checked`.
 
 ### Phase 2: Consolidation
 
