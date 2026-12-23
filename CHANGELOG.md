@@ -6,6 +6,13 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added - look beyond the change, and prove its tests
+
+- The review starts by writing down the rule a change adds and checking every
+  other place it must hold, including code the change does not touch.
+- New `hermaguard-proof`: runs the tests in a change on the old code and the new
+  code. Tests that pass on both are reported as `NOT_PROVEN`.
+
 ### Fixed - clippy never ran on Rust files
 
 - The pre-scan looked for a program called `clippy`, which does not exist, so every
