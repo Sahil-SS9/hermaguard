@@ -201,11 +201,10 @@ class UnreadableOutput(unittest.TestCase):
                 with self.subTest(tool=name, text=text):
                     self.assertTrue(self.run_tool(name, text)[0])
 
-    def test_empty_output_is_an_error_except_for_quiet_gosec(self):
-        for name in ("bandit", "semgrep", "eslint"):
+    def test_empty_output_is_an_error(self):
+        for name in ("bandit", "semgrep", "gosec", "eslint"):
             with self.subTest(tool=name):
                 self.assertTrue(self.run_tool(name, "")[0])
-        self.assertIsNone(self.run_tool("gosec", "")[0])
 
     def test_files_the_tool_could_not_read_are_named_and_findings_kept(self):
         hit = {"check_id": "r", "path": "b.ts", "start": {"line": 1}, "extra": {"severity": "ERROR"}}
@@ -325,6 +324,89 @@ class RealEslint(unittest.TestCase):
             self.assertNotEqual(folder, tempfile.gettempdir())
             self.assertEqual(others, 0)
             self.assertFalse(os.path.exists(folder))
+
+
+GOSEC = os.environ.get("HERMAGUARD_TEST_GOSEC") or shutil.which("gosec")
+
+
+@unittest.skipUnless(GOSEC and shutil.which("go"), "needs go and gosec")
+class RealGosec(unittest.TestCase):
+    """gosec takes packages. Given files it read nothing, and that was reported as a clean scan."""
+
+    mod = load()
+    RUN = ('package {pkg}\n\nimport (\n\t"os"\n\t"os/exec"\n)\n\nfunc {name}() {{\n'
+           '\t_ = exec.Command(\n\t\t"sh",\n\t\tos.Args[1],\n\t).Run(){tail}\n}}\n')
+
+    def scan(self, files, ask, **mode):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in files.items():
+                path = Path(d, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            old = os.getcwd()
+            os.chdir(d)
+            try:
+                find = lambda n: GOSEC if n == "gosec" else None
+                with mock.patch.object(self.mod, "find_tool", side_effect=find):
+                    out = self.mod.run_prescan(ask, restrict_tools=["gosec"], **mode)
+            finally:
+                os.chdir(old)
+        return out["stats"]["state"], {(f["file"], f["line"], f["end_line"]) for f in out["findings"]}, out
+
+    def run_file(self, pkg="main", name="main", tail=""):
+        return self.RUN.format(pkg=pkg, name=name, tail=tail)
+
+    def test_a_fault_is_found_with_its_whole_range(self):
+        files = {"go.mod": "module m\n\ngo 1.21\n", "main.go": self.run_file()}
+        state, found, _ = self.scan(files, ["main.go"])
+        self.assertEqual(state, "complete")
+        self.assertIn(("main.go", 9, 12), found)
+
+    def test_modules_below_the_top_folder_and_imports_between_packages(self):
+        files = {"go/go.mod": "module example.com/m\n\ngo 1.21\n",
+                 "go/cmd/main.go": 'package main\n\nimport "example.com/m/lib"\n\nfunc main() { lib.Do() }\n',
+                 "go/lib/lib.go": self.run_file("lib", "Do"), "go/lib/other.go": self.run_file("lib", "Other"),
+                 "tool/go.mod": "module t\n\ngo 1.21\n", "tool/t.go": self.run_file()}
+        state, found, _ = self.scan(files, ["go/cmd/main.go", "go/lib/lib.go", "tool/t.go"])
+        # other.go is in a scanned package, but nobody asked about it
+        self.assertEqual((state, {f for f, _, _ in found}), ("complete", {"go/lib/lib.go", "tool/t.go"}))
+
+    def test_test_files_are_read(self):
+        files = {"go.mod": "module m\n\ngo 1.21\n", "a.go": "package m\n", "a_test.go": self.run_file("m", "helper")}
+        state, found, _ = self.scan(files, ["a_test.go"])
+        self.assertEqual((state, {f for f, _, _ in found}), ("complete", {"a_test.go"}))
+
+    def test_what_was_not_read_is_not_clean(self):
+        mod = "module m\n\ngo 1.21\n"
+        cases = {"does not parse": ({"go.mod": mod, "a.go": "package m\n\nfunc {\n"}, ["a.go"]),
+                 "built for another system": ({"go.mod": mod, "a.go": "package m\n",
+                                               "b.go": "//go:build plan9\n\npackage m\n"}, ["a.go", "b.go"]),
+                 "missing import": ({"go.mod": mod, "a.go": 'package m\n\nimport _ "example.com/gone"\n'}, ["a.go"])}
+        for label, (files, ask) in cases.items():
+            with self.subTest(label):
+                state, _, out = self.scan(files, ask)
+                self.assertNotEqual(state, "complete", out["stats"])
+
+    def test_only_the_files_left_out_count_as_unread(self):
+        files = {"go.mod": "module m\n\ngo 1.21\n", "a.go": "package m\n", "b.go": "//go:build plan9\n\npackage m\n"}
+        state, _, out = self.scan(files, ["a.go", "b.go"])
+        self.assertEqual((state, {f["path"]: f["status"] for f in out["files"]}),
+                         ("partial", {"a.go": "examined", "b.go": "not_examined"}))
+        self.assertIn("b.go", out["stats"]["tools_skipped"][0])
+
+    def test_suppressed_findings_show_in_a_strict_scan(self):
+        files = {"go.mod": "module m\n\ngo 1.21\n", "main.go": self.run_file(tail=" // #nosec")}
+        text = files["main.go"].replace("\t_ = exec", "\t// #nosec\n\t_ = exec")
+        files["main.go"] = text
+        self.assertEqual(self.scan(files, ["main.go"])[:2], ("complete", set()))
+        state, found, _ = self.scan(files, ["main.go"], strict=True)
+        self.assertEqual((state, bool(found)), ("complete", True))
+
+    def test_a_file_name_cannot_become_an_option(self):
+        files = {"go.mod": "module m\n\ngo 1.21\n", "-nosec/a.go": self.run_file("x", "Do")}
+        # go itself refuses such a folder name, so the scan is not complete
+        state, found, _ = self.scan(files, ["-nosec/a.go"])
+        self.assertEqual((state == "complete", bool(found)), (False, True))
 
 
 if __name__ == "__main__":

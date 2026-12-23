@@ -88,9 +88,8 @@ LANGUAGE_TOOLS = {
         {
             "name": "gosec",
             "install_hint": "go install github.com/securego/gosec/v2/cmd/gosec@latest",
-            "build_cmd": lambda files, tmpdir: [
-                "gosec", "-fmt", "json", "-quiet", *files
-            ],
+            # takes packages, not files: see _run_gosec
+            "build_cmd": lambda dirs, tmpdir: ["gosec", "-fmt", "json", "-tests", *dirs],
             "parse": "_parse_gosec",
         },
     ],
@@ -317,13 +316,18 @@ def _parse_gosec(output: str) -> list:
     except json.JSONDecodeError:
         return []
     findings = []
+    # a statement over several lines is reported as "9-12"
+    def lines(issue):
+        first, _, last = str(issue.get("line") or 0).partition("-")
+        return int(first), int(last or first)
     for issue in (data.get("Issues") or []) if isinstance(data, dict) else (data if isinstance(data, list) else []):
         findings.append({
             "tool": "gosec",
             "rule_id": issue.get("rule_id", ""),
             "severity": issue.get("severity", "MEDIUM").upper(),
             "file": issue.get("file", ""),
-            "line": int(issue.get("line", 0)),
+            "line": lines(issue)[0],
+            "end_line": lines(issue)[1],
             "message": issue.get("details", ""),
             "category": "security",
         })
@@ -457,8 +461,8 @@ def _unread(tool: str, output: str, stderr: str = "", files: list = ()) -> str |
     if tool == "ruff":
         failed = re.findall(r"Failed to lint (.+?):", stderr)
         return f"could not lint {name_list(failed)}" if failed else None
-    if tool not in JSON_OUTPUT or (tool == "gosec" and not output.strip()):
-        return None                       # gosec -quiet prints nothing when clean
+    if tool not in JSON_OUTPUT:
+        return None
     try:
         data = json.loads(output)
     except ValueError:
@@ -474,6 +478,8 @@ def _unread(tool: str, output: str, stderr: str = "", files: list = ()) -> str |
         looked_at = (data.get("paths") or {}).get("scanned")
     elif tool == "gosec":
         names = list(data.get("Golang errors") or {})
+        if not names and (data.get("Stats") or {}).get("files") == 0:
+            return "read no files"
     else:
         names = [f.get("filePath") for f in data if any(m.get("fatal") for m in f.get("messages", []))]
         looked_at = [f.get("filePath", "") for f in data
@@ -488,9 +494,81 @@ def _unread(tool: str, output: str, stderr: str = "", files: list = ()) -> str |
     return None
 
 
+def _module_root(folder: str) -> str:
+    """The folder holding the go.mod that covers `folder`, or `folder` itself."""
+    here = folder
+    while not os.path.isfile(os.path.join(here, "go.mod")):
+        if os.path.dirname(here) == here:
+            return folder
+        here = os.path.dirname(here)
+    return here
+
+
+class LeftOut(str):
+    """An error about some files only: the tool did read the others."""
+    files: frozenset = frozenset()
+
+
+def _go_files_left_out(dirs: list, root: str) -> set:
+    """Files that build tags or their name exclude on this system. gosec skips
+    them without a word."""
+    try:
+        listed = subprocess.run(["go", "list", "-e", "-json=Dir,IgnoredGoFiles", *dirs], cwd=root,
+                                capture_output=True, text=True, timeout=120).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return set()                      # gosec needs go as well, and says so itself
+    out, at, decoder = set(), 0, json.JSONDecoder()
+    while listed[at:].strip():
+        try:
+            package, used = decoder.raw_decode(listed[at:].lstrip())
+        except ValueError:
+            break
+        at += len(listed[at:]) - len(listed[at:].lstrip()) + used
+        if isinstance(package, dict):
+            out |= {os.path.realpath(os.path.join(package.get("Dir", ""), n)) for n in package.get("IgnoredGoFiles") or []}
+    return out
+
+
+def _run_gosec(tool_def: dict, files: list, tmpdir: str, strict: bool) -> tuple[str | None, list]:
+    """gosec reads whole packages, from inside their module. Run it once per
+    module and keep what it says about the files asked for."""
+    modules: dict = {}
+    for f in files:
+        real = os.path.realpath(f)
+        modules.setdefault(_module_root(os.path.dirname(real)), {})[real] = f
+    problems, findings, unbuilt = [], [], {}
+    for root, wanted in modules.items():
+        dirs = sorted({"./" + os.path.relpath(os.path.dirname(real), root) for real in wanted})
+        one = dict(tool_def, build_cmd=lambda _files, tmp, dirs=dirs: tool_def["build_cmd"](
+            [*(STRICT_FLAGS["gosec"] if strict else []), *dirs], tmp))
+        err, found = _run_command(one, list(wanted.values()), tmpdir, cwd=root)
+        unbuilt.update({wanted[real]: real for real in _go_files_left_out(dirs, root) & set(wanted)})
+        if err:
+            problems.append(err)
+        findings += [dict(f, file=wanted[os.path.realpath(os.path.join(root, f["file"]))]) for f in found
+                     if os.path.realpath(os.path.join(root, f["file"])) in wanted]
+    if unbuilt:
+        names = sorted(map(os.path.basename, unbuilt.values()))
+        more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+        problem = f"gosec left out {', '.join(names[:5])}{more}: build tags exclude them here"
+        if not problems:
+            err = LeftOut(problem)
+            err.files = frozenset(unbuilt)
+            return err, findings
+        problems.append(problem)
+    return "; ".join(problems) or None, findings
+
+
 def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False,
              isolate: bool = False) -> tuple[str | None, list]:
     """Run a single tool. Returns (None, [findings]) on success or (error_msg, []) on failure."""
+    if tool_def["name"] == "gosec" and files:
+        return _run_gosec(tool_def, files, tmpdir, strict)
+    return _run_command(tool_def, files, tmpdir, strict, isolate)
+
+
+def _run_command(tool_def: dict, files: list, tmpdir: str, strict: bool = False,
+                 isolate: bool = False, cwd: str | None = None) -> tuple[str | None, list]:
     if not files:
         return f"no files for {tool_def['name']}", []
 
@@ -509,7 +587,7 @@ def run_tool(tool_def: dict, files: list, tmpdir: str, strict: bool = False,
         # the file list is last on every command these flags apply to
         cmd[-len(safe_files):-len(safe_files)] = extra
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120, cwd=cwd,
                                 env=dict(os.environ, ESLINT_USE_FLAT_CONFIG="true"))  # ESLint 8 needs telling
     except subprocess.TimeoutExpired:
         return f"{tool_def['name']} timed out", []
@@ -774,13 +852,19 @@ def run_prescan(files: list, restrict_tools: list | None = None,
                 err, findings = run_tool(tool, g["files"], scratch, **mode)
             if err:
                 note_skipped(f"{tool['name']} ({err})")
-                for f in g["files"]:
-                    failures.setdefault(f, []).append(err)
-                all_findings.extend(findings)
-                continue
+                unread = err.files if isinstance(err, LeftOut) else g["files"]
+                for f in unread:
+                    failures.setdefault(f, []).append(str(err))
+                if set(unread) >= set(g["files"]):
+                    all_findings.extend(findings)
+                    continue
+            else:
+                unread = ()
             note_run(tool["name"])
             all_findings.extend(findings)
             for f in g["files"]:
+                if f in unread:
+                    continue
                 if tool["name"] not in records[f]["examined_by"]:
                     records[f]["examined_by"].append(tool["name"])
 

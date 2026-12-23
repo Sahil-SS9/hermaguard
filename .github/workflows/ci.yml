@@ -25,6 +25,11 @@ jobs:
       - name: Install ESLint as the Action does (its tests are skipped without it)
         run: npm install -g eslint@10 @typescript-eslint/parser@8 typescript@5
 
+      - name: Install gosec (its tests are skipped without it)
+        run: |
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.31.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
       - name: Allow bubblewrap, so the isolation tests run
         run: |
           sudo apt-get install -y -q bubblewrap >/dev/null
