@@ -6,6 +6,14 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added - PoCs cannot reach your files or network
+
+- **Security:** on Linux with bubblewrap, `hermaguard-verify` runs a PoC with no
+  network, no view of other processes, and no files but the system's programs,
+  Python and its own folder. Elsewhere it runs as before, and the record and the
+  output say so. `--require-isolation` refuses to run without it. `--allow-read`
+  opens a folder, such as a compiler in your home.
+
 ### Fixed - the real-change benchmark could credit the wrong finding
 
 - Matching words no longer score as `found`. They are `likely` until a person
