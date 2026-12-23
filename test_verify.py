@@ -571,6 +571,28 @@ class TestTargetMustRun(unittest.TestCase):
                           expect_fail=True, line=3)
         self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
 
+    def test_running_out_of_items_is_an_error_too(self):
+        app = ("def first(items):\n    return next(iter(items))\n"
+               "class Items:\n    def __iter__(self):\n        return self\n    def __next__(self):\n        raise StopIteration\n")
+        hidden = "import app\ntry:\n    app.first([])\nexcept StopIteration:\n    pass\n"
+        for label, poc, line, verdict in (("escapes the function", hidden, 2, "UNVERIFIED"),
+                                          ("how an iterator ends", "import app\nlist(app.Items())\n", 7, "REFUTED")):
+            with self.subTest(label):
+                ev = self.run_poc(poc, target_text=app, expect_fail=True, line=line)
+                self.assertEqual(ev["verdict"], verdict, ev)
+
+    def test_control_that_breaks_for_another_reason_proves_nothing(self):
+        app = "def limit(cfg):\n    return cfg['limit']\n"
+        poc = "import app\ntry:\n    app.limit({})\nexcept Exception as e:\n    print(type(e).__name__)\n"
+        for label, control, verdict in (
+                ("typo in the fix", "def limit(cfg):\n    return cgf.get('limit')\n", "UNVERIFIED"),
+                ("typo re-raised", "def limit(cfg):\n    try:\n        return cgf.get('limit')\n    except NameError:\n        raise\n", "UNVERIFIED"),
+                ("returns a default", "def limit(cfg):\n    return cfg.get('limit')\n", "VERIFIED"),
+                ("rejects bad input", "def limit(cfg):\n    if 'limit' not in cfg:\n        raise ValueError('no limit')\n    return cfg['limit']\n", "VERIFIED")):
+            with self.subTest(label):
+                ev = self.run_poc(poc, target_text=app, expect_output="KeyError", line=2, control=control)
+                self.assertEqual(ev["verdict"], verdict, ev)
+
     def test_python_script_without_an_extension(self):
         run = "import subprocess, sys\nr = subprocess.run([sys.executable, 'deploy'], capture_output=True, text=True)\nprint(r.stderr)\n"
         for text, seen in (("#!/usr/bin/env python3\nraise ZeroDivisionError('boom')\n", "executed"),

@@ -303,9 +303,10 @@ def _watch(target, traced, lines, in_function, cited, marker, folder):
     started = subprocess.Popen.__init__
     if traced:
         # Notes "executed" when the cited function runs, "reached" when the cited
-        # line does, and "raised" when an exception leaves that function.
+        # line does, "raised" when an exception leaves that function, and "broke"
+        # when that exception was not one the target raises on purpose.
         from opcode import opname
-        known, relevant, failing = {}, {}, set()
+        known, relevant, failing = {}, {}, {}
         def is_target(name):
             if name not in known:
                 try:
@@ -318,9 +319,14 @@ def _watch(target, traced, lines, in_function, cited, marker, folder):
                 relevant[code] = wanted is None or (
                     (not in_function or bool(code.co_flags & 1)) and any(n in wanted for _, _, n in code.co_lines()))
             return relevant[code]
+        def on_purpose(tb):                # a raise statement in the target, not a bare re-raise
+            while tb.tb_next is not None:
+                tb = tb.tb_next
+            code, at = tb.tb_frame.f_code, tb.tb_lasti
+            return is_target(code.co_filename) and opname[code.co_code[at]] == "RAISE_VARARGS" and code.co_code[at + 1] > 0
         def trace(frame, event, arg):
             if event == "call":
-                if len(seen) == 3 or not is_target(frame.f_code.co_filename) or not matters(frame.f_code):
+                if len(seen) == 4 or not is_target(frame.f_code.co_filename) or not matters(frame.f_code):
                     return None
                 if wanted is None:
                     note("executed")
@@ -332,13 +338,18 @@ def _watch(target, traced, lines, in_function, cited, marker, folder):
                 if "reached" in seen:
                     frame.f_trace_lines = False    # only exceptions matter now
             elif event == "exception":
-                if not issubclass(arg[0], (StopIteration, StopAsyncIteration, GeneratorExit)):
-                    failing.add(id(frame))
+                # these two are how an iterator says it is finished
+                ends = frame.f_code.co_name in ("__next__", "__anext__") and issubclass(
+                    arg[0], (StopIteration, StopAsyncIteration))
+                if not ends and not issubclass(arg[0], GeneratorExit):
+                    failing[id(frame)] = on_purpose(arg[2])
             elif event == "return" and id(frame) in failing:
-                failing.discard(id(frame))
+                deliberate = failing.pop(id(frame))
                 # a normal exit ends on a return or yield instruction
                 if arg is None and not opname[frame.f_code.co_code[frame.f_lasti]].startswith(("RETURN", "YIELD")):
                     note("raised")
+                    if not deliberate:
+                        note("broke")
             return trace
         def launch(self, args, *more, **options):
             env = options.get("env")
@@ -599,7 +610,9 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line, 
             evidence["signal"] = ("expected signal not observed, but an error left the cited code — check whether the "
                                   "PoC hid it" if "raised" in notes else
                                   "the cited line itself never ran, so this says nothing about it")
-        evidence["clean"] = (not failed and not matched and exercised != "no"
+        # A fixed copy may reject bad input with an error of its own, but an
+        # accidental error means it broke in another way.
+        evidence["clean"] = (not failed and not matched and exercised != "no" and "broke" not in notes
                              and "Traceback (most recent call last)" not in combined)
         return evidence
     finally:
