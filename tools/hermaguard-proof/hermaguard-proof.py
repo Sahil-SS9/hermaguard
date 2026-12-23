@@ -11,7 +11,7 @@ Verdicts:
     PROVEN       passes on the new code, fails on the old code
     NOT_PROVEN   passes on both: the tests would not notice the fault coming back
     FAILS        fails on the new code
-    DID_NOT_RUN  no test ran (skipped, not collected, or the command is missing)
+    DID_NOT_RUN  no test ran on one of them (skipped, not collected, command missing)
     NO_TESTS     the change contains no test file
 Only PROVEN exits 0. Read the old-code output it prints: a test can also fail
 there because a new function is missing, which says less than a wrong answer.
@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -67,6 +68,43 @@ def export(repo, revision, into):
     Path(into).mkdir()
     shutil.unpack_archive(str(archive), into, "tar", **({"filter": "tar"} if sys.version_info >= (3, 12) else {}))
     archive.unlink()
+
+
+def overlay(repo, revision, names, folder):
+    """Put the named files of a revision into `folder`, never through a link."""
+    for name in names:
+        at = Path(folder)
+        for part in Path(name).parts[:-1]:
+            at = at / part
+            if at.is_symlink() or at.is_file():     # a folder in the new code, so it replaces this
+                at.unlink()
+            at.mkdir(exist_ok=True)
+        target = at / Path(name).name
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target)
+        elif target.is_symlink() or target.exists():
+            target.unlink()
+        mode, _, rest = git(repo, "ls-tree", "-z", revision, "--", f":(literal){name}").partition(" ")
+        kind, sha = rest.split("\t")[0].split(" ")
+        if kind != "blob":
+            continue                       # a submodule has no content here
+        content = git(repo, "cat-file", "blob", sha, binary=True)
+        if mode == "120000":
+            os.symlink(os.fsdecode(content), target)
+        else:
+            target.write_bytes(content)
+            target.chmod(0o755 if mode == "100755" else 0o644)
+
+
+def stop_group(proc):
+    """Stop the run and everything it started."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL) if os.name == "posix" else proc.kill()
+    except (ProcessLookupError, PermissionError):
+        pass
+    proc.wait()
+    for stream in (proc.stdout, proc.stderr):
+        stream.close()
 
 
 def isolation(work, folder, allow_read):
@@ -112,15 +150,20 @@ def run(box, folder, home, command, timeout):
            **{k: v for k, v in os.environ.items() if k in ("GOMODCACHE", "GOFLAGS", "GOPROXY", "GOTOOLCHAIN", "CARGO_HOME",
                                                            "RUSTUP_HOME", "NODE_PATH", "VIRTUAL_ENV")}}
     try:
-        done = subprocess.run([*(box or []), *command], cwd=folder, env=env, capture_output=True, text=True,
-                              errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
-        code, text = done.returncode, done.stdout + done.stderr
-        if box and code and done.stderr.startswith("bwrap: execvp "):
+        # its own process group, so that a timeout also stops what it started
+        proc = subprocess.Popen([*(box or []), *command], cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=os.name == "posix")
+    except OSError as e:
+        return {"exit_code": 127, "tests_ran": None, "output": f"could not start: {e}"}
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        code, text = proc.returncode, out + err
+        if box and code and err.startswith("bwrap: execvp "):
             code = 127                     # the program is not there
     except subprocess.TimeoutExpired:
         code, text = None, "timed out"
-    except OSError as e:
-        code, text = 127, f"could not start: {e}"
+    finally:
+        stop_group(proc)
     return {"exit_code": code, "tests_ran": count_ran(text), "output": text[-OUTPUT_LIMIT:]}
 
 
@@ -129,12 +172,12 @@ def judge(old, new):
         return "DID_NOT_RUN", "no test ran on the new code"
     if new["exit_code"] != 0:
         return "FAILS", "the tests do not pass on the new code"
-    if old["exit_code"] == 0 and old["tests_ran"] != 0:
+    if old["exit_code"] == 127 or old["tests_ran"] == 0:
+        return "DID_NOT_RUN", "no test ran on the old code, so there is nothing to compare"
+    if old["exit_code"] == 0:
         return "NOT_PROVEN", "the same tests pass on the old code, so they would not notice the fault coming back"
     if old["exit_code"] is None:
         return "NOT_PROVEN", "the old code timed out, which does not show what the tests check"
-    if old["tests_ran"] == 0 and old["exit_code"] == 0:
-        return "NOT_PROVEN", "no test ran on the old code"
     return "PROVEN", "the tests fail on the old code and pass on the new code"
 
 
@@ -145,28 +188,24 @@ def prove(repo, base, head, command, timeout=600, allow_read=(), require_isolati
            "test_files": kept, "deleted_test_files": deleted}
     if not kept:
         return {**out, "verdict": "NO_TESTS", "reason": "the change adds or edits no test file"}
-    with tempfile.TemporaryDirectory(prefix="hermaguard-proof-") as work:
-        work = os.path.realpath(work)
-        folders = {name: os.path.join(work, name) for name in ("old", "new")}
-        export(repo, base, folders["old"])
-        export(repo, head, folders["new"])
-        for name in kept:                      # the new tests on the old code
-            source, target = Path(folders["new"], name), Path(folders["old"], name)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.is_symlink() or target.exists():
-                target.unlink()
-            shutil.copy2(source, target, follow_symlinks=False)
-        home = os.path.join(work, "home")
-        os.mkdir(home)
-        results = {}
-        for name, folder in folders.items():
+    results = {}
+    # One after the other, each in a folder of its own: what the old code leaves
+    # behind must not reach the new code's run.
+    for name, revision in (("old", base), ("new", head)):
+        with tempfile.TemporaryDirectory(prefix="hermaguard-proof-") as work:
+            work = os.path.realpath(work)
+            folder, home = os.path.join(work, "code"), os.path.join(work, "home")
+            export(repo, revision, folder)
+            os.mkdir(home)
+            if name == "old":
+                overlay(repo, head, kept, folder)
             box, how = isolation(work, folder, allow_read)
             out["isolated"], out["isolation"] = box is not None, how
             if box is None and require_isolation:
                 return {**out, "verdict": "DID_NOT_RUN", "reason": f"not run: isolation was required ({how})"}
             results[name] = run(box, folder, home, command, timeout)
-        verdict, reason = judge(results["old"], results["new"])
-        return {**out, "verdict": verdict, "reason": reason, **results}
+    verdict, reason = judge(results["old"], results["new"])
+    return {**out, "verdict": verdict, "reason": reason, **results}
 
 
 def main():

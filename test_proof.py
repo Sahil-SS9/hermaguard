@@ -101,6 +101,43 @@ class Proof(unittest.TestCase):
         self.assertEqual((out["verdict"], out["isolated"]), ("FAILS", True))
         self.assertIn("FileNotFoundError", out["new"]["output"])
 
+    def test_a_linked_folder_is_replaced_not_followed(self):
+        outside = Path(self.tmp.name, "host")
+        outside.mkdir()
+        (outside / "test_pay.py").write_text("keep\n")
+        (self.repo / "tests").symlink_to(outside)
+        base = self.commit({"pay.py": OLD})
+        (self.repo / "tests").unlink()
+        out = PROOF.prove(str(self.repo), base, self.commit({"pay.py": NEW, "tests/test_pay.py": GOOD}), COMMAND)
+        self.assertEqual((out["verdict"], (outside / "test_pay.py").read_text()), ("PROVEN", "keep\n"))
+
+    def test_the_old_run_leaves_nothing_for_the_new_one(self):
+        test = HEAD + ("    def test_first_run(self):\n        import os, glob\n        mark = os.path.expanduser('~/mark')\n"
+                       "        self.assertFalse(os.path.exists(mark) or glob.glob('../new*'))\n        open(mark, 'w').close()\n"
+                       "        self.assertEqual(charge(5), 5)\n")
+        self.assertEqual(self.prove({"pay.py": NEW, "tests/test_pay.py": test})["verdict"], "PROVEN")
+
+    def test_a_command_the_old_code_does_not_have_is_not_proof(self):
+        run = "#!/bin/sh\npython3 -m unittest tests/test_pay.py\n"
+        base = self.commit({"pay.py": NEW})
+        (self.repo / "run.sh").write_text(run)
+        (self.repo / "run.sh").chmod(0o755)
+        out = PROOF.prove(str(self.repo), base, self.commit({"tests/test_pay.py": WEAK}), ["./run.sh"])
+        self.assertEqual(out["verdict"], "DID_NOT_RUN", out)
+
+    @unittest.skipUnless(os.name == "posix", "process groups")
+    def test_a_timeout_stops_what_the_tests_started(self):
+        token = f"hg-proof-{os.getpid()}"
+        test = HEAD + ("    def test_hang(self):\n        import subprocess, sys, time\n"
+                       f"        subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', {token!r}])\n        time.sleep(60)\n")
+        base = self.commit({"pay.py": OLD})
+        head = self.commit({"pay.py": NEW, "tests/test_pay.py": test})
+        with mock.patch.object(PROOF.shutil, "which", return_value=None):
+            out = PROOF.prove(str(self.repo), base, head, COMMAND, timeout=3)
+        self.assertEqual((out["verdict"], out["new"]["exit_code"]), ("FAILS", None))
+        listed = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
+        self.assertNotIn(token, listed)
+
     def test_required_isolation_runs_nothing_without_it(self):
         with mock.patch.object(PROOF.shutil, "which", return_value=None):
             out = self.prove({"pay.py": NEW, "tests/test_pay.py": GOOD}, require_isolation=True)
