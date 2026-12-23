@@ -8,4 +8,5 @@ Reply with only this JSON:
 {"findings": [{"file": "path relative to repo/", "line": 0, "symbol": "function or name",
                "severity": "CRITICAL|HIGH|MEDIUM|LOW",
                "trigger_condition": "what goes wrong and when", "consequence": "what it does"}],
- "checks_completed": ["what you actually checked"]}
+ "checks_completed": ["what you actually checked"],
+ "status": "complete, or failed if you could not read the change or run commands"}

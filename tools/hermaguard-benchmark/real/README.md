@@ -26,6 +26,7 @@ JSON as `<folder name>.json` in one directory per arm and run:
 
 - **control:** a fresh agent given only `control-prompt.md`
 - **hermaguard:** a fresh agent running the skill with `--json` on `change.diff`
+  and asked to finish with the reply format in `control-prompt.md`
 
 ```bash
 python3 score.py --arm control=runs/control --arm hermaguard=runs/hg
@@ -36,19 +37,38 @@ control is a candidate for removal.
 
 ## Reading the result
 
-- `found`: a finding names the right place and the cause.
-- `check`: right place, cause not clearly named. Read it and decide.
-- `missed`, `not_run`: silence with no record of work done is `not_run`, never clean.
-- `re_reported` (on `fixed`): a defect came back after it was fixed.
+- `likely`: a finding is in the right place and shares words with the cause. It
+  may still describe another fault, so it is **not** a score yet.
+- `check`: right place, without those words.
+- `missed`: no finding is in the right place.
+- `not_run`: no result, or a review that does not say it finished. An empty review
+  needs `"status": "complete"` and its checks. If your harness sees the
+  reviewer's tools fail, write an `error` field: the reviewer may not say so.
+- `found`, `re_reported` (on `fixed`): a person read the finding and it is the
+  defect. Only `--verdicts` gives these.
 - `unjudged`: findings outside the list. A real change has no complete answer
   list, so these are **not** false alarms until someone reads them.
 - `unjudged_on_fixed`: the same, on `fixed` cases. `quiet` only means the listed
   defect was not reported again, so read this next to it.
 
+## Deciding by hand
+
+Read every `likely` and `check` row against the defect's `note` in `cases.json`,
+without looking at which arm wrote it if you can. Sample the `missed` rows too.
+Then score again with `--verdicts verdicts.json`:
+
+```json
+[{"arm": "control", "run": 1, "case": "tag-cap", "variant": "bug", "defect": "store-writes-uncapped",
+  "state": "found", "finding": 0, "why": "names the batch write that skips the cap"}]
+```
+
+`state` is `found` or `missed`, or on `fixed` `re_reported` or `quiet`. `finding`
+is its number in the result file, from 0. Publish the file with the numbers.
+
 ## Limits
 
 - Nine defects is small: one more or less is 11 points. Repeat runs.
-- The cause test is a keyword match. Read the `check` rows, and sample `found`.
+- A person decides what counts, so say who graded and publish the verdicts.
 - `fixed` includes the maintainer's comments explaining each fix, which makes
   staying quiet easier.
 - A model trained after these pull requests merged may have seen the answers.

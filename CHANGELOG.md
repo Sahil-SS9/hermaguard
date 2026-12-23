@@ -6,6 +6,13 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed - the real-change benchmark could credit the wrong finding
+
+- Matching words no longer score as `found`. They are `likely` until a person
+  confirms them with the new `--verdicts` file.
+- An empty review counts only if it says `"status": "complete"`. One that could
+  not open a file used to be scored as a miss, or as `quiet` on a fixed case.
+
 ### Fixed - a change could switch off the check reviewing it
 
 - **Security:** the Action loaded `hermaguard-rules.yaml` from the pull request
