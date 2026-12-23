@@ -96,39 +96,92 @@ def finding(text, file="pay.py", line=6):
 
 
 class TestScore(Corpus):
-    def score(self, **variants):
+    def score(self, verdicts=(), **variants):
         results = Path(self.tmp.name) / f"results{len(os.listdir(self.tmp.name))}"
         results.mkdir()
         for variant, body in variants.items():
             (results / f"demo--{variant}.json").write_text(json.dumps(body))
-        return SCORE.score([self.case], [results])
+        return SCORE.score([self.case], [results], verdicts)
 
-    def test_right_place_and_cause_is_found(self):
-        out = self.score(bug={"findings": [finding("charge negates the amount")]})
-        self.assertEqual(out["bug"], {"found": 1, "check": 0, "missed": 0, "not_run": 0})
+    @staticmethod
+    def verdict(state, variant="bug", **extra):
+        return {"run": 1, "case": "demo", "variant": variant, "defect": "sign", "state": state,
+                "why": "read it", **extra}
+
+    def counts(self, out, variant="bug"):
+        return {k: v for k, v in out[variant].items() if v}
+
+    def test_matching_words_are_only_likely_until_a_person_confirms(self):
+        body = {"findings": [finding("charge negates the amount")]}
+        self.assertEqual(self.counts(self.score(bug=body)), {"likely": 1})
+        out = self.score([self.verdict("found", finding=0)], bug=body)
+        self.assertEqual((self.counts(out), out["unjudged"]), ({"found": 1}, 0))
+
+    def test_similar_words_about_another_fault_can_be_ruled_out(self):
+        body = {"findings": [finding("charge has no sign in its docstring, unlike the amount")]}
+        self.assertEqual(self.counts(self.score(bug=body)), {"likely": 1})
+        out = self.score([self.verdict("missed")], bug=body)
+        self.assertEqual((self.counts(out), out["unjudged"]), ({"missed": 1}, 1))
 
     def test_right_place_wrong_cause_is_left_to_a_person(self):
-        out = self.score(bug={"findings": [finding("no type hints here")]})
-        self.assertEqual(out["bug"], {"found": 0, "check": 1, "missed": 0, "not_run": 0})
+        body = {"findings": [finding("no type hints here")]}
+        self.assertEqual(self.counts(self.score(bug=body)), {"check": 1})
+
+    def test_a_person_can_credit_a_finding_the_match_overlooked(self):
+        body = {"findings": [finding("no type hints"), finding("refunds become payments", file="other.py")]}
+        out = self.score([self.verdict("found", finding=1)], bug=body)
+        self.assertEqual((self.counts(out), out["unjudged"]), ({"found": 1}, 1))
 
     def test_wrong_file_is_a_miss_and_an_unjudged_extra(self):
         out = self.score(bug={"findings": [finding("charge negates the amount", file="other.py")]})
         self.assertEqual((out["bug"]["missed"], out["unjudged"]), (1, 1))
 
-    def test_silence_without_checks_is_not_run_not_clean(self):
-        out = self.score(bug={"findings": []}, fixed={"findings": []})
-        self.assertEqual(out["bug"]["not_run"], 1)
-        self.assertEqual(out["fixed"], {"quiet": 0, "re_reported": 0, "not_run": 1})
+    def test_a_verdict_that_cannot_be_right_is_refused(self):
+        body = {"findings": [finding("charge negates the amount")]}
+        bad = (self.verdict("found"), self.verdict("found", finding=1), self.verdict("found", finding=-1),
+               self.verdict("found", finding=True), self.verdict("likely", finding=0), self.verdict("quiet"),
+               dict(self.verdict("missed"), why=" "), dict(self.verdict("missed"), defect="sing"),
+               dict(self.verdict("missed"), run=2), "missed")
+        for row in bad:
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                self.score([row], bug=body)
+        with self.assertRaises(ValueError):
+            self.score([self.verdict("missed"), self.verdict("found", finding=0)], bug=body)
+
+    def test_one_finding_is_not_credited_for_two_defects(self):
+        self.case["defects"].append(dict(self.case["defects"][0], id="other"))
+        body = {"findings": [finding("charge negates the amount")]}
+        both = [self.verdict("found", finding=0), dict(self.verdict("found", finding=0), defect="other")]
+        with self.assertRaises(ValueError):
+            self.score(both, bug=body)
+        self.assertEqual(self.counts(self.score(both[1:], bug=body)), {"found": 1, "missed": 1})
+
+    def test_a_review_that_could_not_run_is_not_run(self):
+        blind = {"findings": [], "checks_completed": ["Unable to read any file: every command failed"]}
+        for body in (blind, dict(blind, status="failed"), dict(blind, status="complete", error="sandbox broken"),
+                     {"findings": []}, {"findings": [], "status": "complete"}):
+            with self.subTest(body=body):
+                out = self.score(bug=body, fixed=body)
+                self.assertEqual((self.counts(out), self.counts(out, "fixed")), ({"not_run": 1}, {"not_run": 1}))
+        with self.assertRaises(ValueError):
+            self.score([self.verdict("missed")], bug=blind)
+
+    def test_a_finished_review_with_no_findings_is_a_miss(self):
+        body = {"findings": [], "status": "complete", "checks_completed": ["read pay.py"]}
+        out = self.score(bug=body, fixed=body)
+        self.assertEqual((self.counts(out), self.counts(out, "fixed")), ({"missed": 1}, {"quiet": 1}))
 
     def test_missing_result_file_is_not_run(self):
         out = self.score()
         self.assertEqual((out["bug"]["not_run"], out["fixed"]["not_run"]), (1, 1))
 
     def test_reporting_a_fixed_defect_again_is_counted(self):
-        out = self.score(fixed={"findings": [finding("charge negates the amount")]})
-        self.assertEqual(out["fixed"]["re_reported"], 1)
-        quiet = self.score(fixed={"findings": [], "checks_completed": ["read pay.py"]})
-        self.assertEqual(quiet["fixed"]["quiet"], 1)
+        body = {"findings": [finding("charge negates the amount")]}
+        self.assertEqual(self.counts(self.score(fixed=body), "fixed"), {"likely": 1})
+        out = self.score([self.verdict("re_reported", "fixed", finding=0)], fixed=body)
+        self.assertEqual(self.counts(out, "fixed"), {"re_reported": 1})
+        out = self.score([self.verdict("quiet", "fixed")], fixed=body)
+        self.assertEqual((self.counts(out, "fixed"), out["unjudged_on_fixed"]), ({"quiet": 1}, 1))
 
     def test_extra_findings_on_a_fixed_case_are_shown(self):
         out = self.score(fixed={"findings": [finding("no type hints here", file="other.py")]})
@@ -139,8 +192,26 @@ class TestScore(Corpus):
         for folder, text in ((first, "charge negates the amount"), (second, "no type hints here")):
             folder.mkdir()
             (folder / "demo--bug.json").write_text(json.dumps({"findings": [finding(text)]}))
-        out = SCORE.score([self.case], [first, second])
-        self.assertEqual((out["bug"]["found"], out["bug"]["check"]), (1, 1))
+        out = SCORE.score([self.case], [first, second], [dict(self.verdict("found", finding=0), run=2)])
+        self.assertEqual(self.counts(out), {"likely": 1, "found": 1})
+
+    def test_command_line_reads_verdicts_per_arm(self):
+        tmp = Path(self.tmp.name)
+        (tmp / "cases.json").write_text(json.dumps({"cases": [self.case]}))
+        for arm in ("a", "b"):
+            (tmp / arm).mkdir()
+            (tmp / arm / "demo--bug.json").write_text(json.dumps({"findings": [finding("charge negates the amount")]}))
+        def run(verdicts):
+            (tmp / "verdicts.json").write_text(json.dumps(verdicts))
+            return subprocess.run([sys.executable, str(REAL / "score.py"), "--arm", f"a={tmp / 'a'}", "--arm", f"b={tmp / 'b'}",
+                                   "--cases", str(tmp / "cases.json"), "--verdicts", str(tmp / "verdicts.json"),
+                                   "--json", str(tmp / "out.json")], capture_output=True, text=True)
+        done = run([dict(self.verdict("missed"), arm="b")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        out = json.loads((tmp / "out.json").read_text())
+        self.assertEqual((self.counts(out["a"]), self.counts(out["b"])), ({"likely": 1}, {"missed": 1}))
+        self.assertIn("NOT FINAL", done.stdout)
+        self.assertNotEqual(run([dict(self.verdict("missed"), arm="c")]).returncode, 0)
 
 
 class TestPublishedCases(unittest.TestCase):
