@@ -595,9 +595,12 @@ def _run_clippy(tool_def: dict, files: list) -> tuple[str | None, list]:
             unread.update(name for names in wanted.values() for name in names)
             continue
         found = _parse_cargo(done.stdout)
-        if done.returncode:               # what comes after the first error was not read
-            problems.append("clippy did not get through the crate in " + os.path.relpath(root))
+        # A crate may deny its own warnings; everything that compiled was read.
+        # A crash or error level means nothing after it was.
+        if done.returncode and '\"level\":\"error\"' in done.stdout:
+            problems.append("clippy stopped on an error in " + os.path.relpath(root))
             unread.update(name for names in wanted.values() for name in names)
+            continue
         top = os.path.dirname(place) or root          # paths are relative to the workspace
         for f in found:
             for name in wanted.get(os.path.realpath(os.path.join(top, f["file"])), []):
