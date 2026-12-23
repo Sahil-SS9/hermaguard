@@ -140,7 +140,7 @@ class TestEndToEndLoop(unittest.TestCase):
             for i in range(3):
                 conn.execute(
                     "INSERT INTO findings VALUES (?,?,?,?,?,?,?,?,?)",
-                    (f"F{i}", "run1", "LOW", "edge-case-hunter", "src/app.py",
+                    (f"F{i}", f"run{i}", "LOW", "edge-case-hunter", "src/app.py",
                      "assert used in production", "dismissed-false-positive", "", "2026-01-01"))
             conn.commit()
             conn.close()
@@ -213,12 +213,12 @@ class TestRulesStayInTheirFile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             db, out = os.path.join(d, "fb.db"), os.path.join(d, "rules.yaml")
             conn = sqlite3.connect(db)
-            conn.execute("CREATE TABLE findings (finding_id TEXT PRIMARY KEY, source_agent TEXT, "
+            conn.execute("CREATE TABLE findings (finding_id TEXT PRIMARY KEY, run_id TEXT, source_agent TEXT, "
                          "file_path TEXT, trigger_condition TEXT, status TEXT)")
             rows = [("src/app.py", self.MESSAGE)] * 3 + [(f"{x}.py", "spread thin") for x in "abc"]
             for i, (path, trigger) in enumerate(rows):
-                conn.execute("INSERT INTO findings VALUES (?,?,?,?,?)",
-                             (f"F{i}", "edge-case-hunter", path, trigger, "dismissed-false-positive"))
+                conn.execute("INSERT INTO findings VALUES (?,?,?,?,?,?)",
+                             (f"F{i}", f"run{i}", "edge-case-hunter", path, trigger, "dismissed-false-positive"))
             conn.commit()
             conn.close()
             with mock.patch.dict(os.environ, {"HERMAGUARD_FEEDBACK_DB": db}):

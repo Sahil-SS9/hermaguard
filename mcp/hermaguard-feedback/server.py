@@ -381,11 +381,11 @@ def tool_accept_finding(conn, args):
         row = conn.execute("SELECT file_path, trigger_condition, source_agent FROM findings WHERE finding_id = ?", (fid,)).fetchone()
         # A rule belongs to one file, so a finding without a file makes none.
         if row and row["file_path"]:
-            # Count dismissed findings, not clicks: repeating the action on one
-            # finding is still one judgement.
+            # Count runs, not clicks or findings: one review that dismisses the
+            # same warning in several places is still one judgement.
             key = (row["source_agent"], row["trigger_condition"], row["file_path"])
             count = conn.execute(
-                "SELECT COUNT(*) FROM findings WHERE source_agent = ? AND trigger_condition = ? "
+                "SELECT COUNT(DISTINCT run_id) FROM findings WHERE source_agent = ? AND trigger_condition = ? "
                 "AND file_path = ? AND status = 'dismissed-false-positive'", key,
             ).fetchone()[0]
 
@@ -397,7 +397,7 @@ def tool_accept_finding(conn, args):
                        (rule_id, pattern, reason, created_at, dismissals, file_scope)
                        VALUES (?, ?, ?, ?, ?, ?)""",
                     (rule_id, f"{row['source_agent']}:{row['trigger_condition'][:80]}",
-                     f"Dismissed {count}x as false positive", now, count, row["file_path"]),
+                     f"Dismissed as false positive in {count} runs", now, count, row["file_path"]),
                 )
 
     conn.commit()

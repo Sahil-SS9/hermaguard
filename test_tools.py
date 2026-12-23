@@ -414,6 +414,16 @@ class TestRuleCompiler(unittest.TestCase):
             self.assertEqual(rules[0]["dismissals"], 3)
             self.assertIn("null-check", rules[0]["pattern"])
 
+    def test_three_places_in_one_run_are_one_dismissal(self):
+        self._seed_db()
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE findings SET run_id = 'one'")
+        conn.commit()
+        conn.close()
+        with mock.patch.object(self.mod, "DB_PATH", self.db_path):
+            self.assertEqual(self.mod.compile_rules(min_dismissals=3), [])
+            self.assertEqual(self.mod.compile_rules(min_dismissals=1)[0]["dismissals"], 1)
+
     def test_below_threshold_no_rules(self):
         """With min_dismissals=5, 3 dismissals → no rules."""
         self._seed_db()

@@ -267,6 +267,12 @@ class TestHistoryAndScope(unittest.TestCase):
             self.dismiss()
         self.assertEqual(MCP.tool_get_suppression_rules(self.conn), [])
 
+    def test_three_places_in_one_run_make_no_rule(self):
+        for i in range(4):
+            self.record("r1", "2026-01-01", fid=f"P-{i}")
+            self.dismiss(f"P-{i}")
+        self.assertEqual(MCP.tool_get_suppression_rules(self.conn), [])
+
     def test_three_runs_in_one_file_make_a_rule_for_that_file(self):
         for n, file in enumerate(("src/app.py", "src/app.py", "src/other.py"), 1):
             self.record(f"r{n}", f"2026-01-0{n}", file=file)

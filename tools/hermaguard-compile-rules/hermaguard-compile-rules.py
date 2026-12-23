@@ -36,12 +36,12 @@ def compile_rules(min_dismissals: int = 3) -> list:
             source_agent,
             trigger_condition,
             file_path,
-            COUNT(*) as dismissals,
+            COUNT(DISTINCT run_id) as dismissals,
             GROUP_CONCAT(DISTINCT finding_id) as finding_ids
         FROM findings
         WHERE status = 'dismissed-false-positive' AND COALESCE(file_path, '') != ''
         GROUP BY source_agent, trigger_condition, file_path
-        HAVING COUNT(*) >= ?
+        HAVING COUNT(DISTINCT run_id) >= ?
         ORDER BY dismissals DESC
     """, (min_dismissals,)).fetchall()
 
@@ -61,7 +61,7 @@ def compile_rules(min_dismissals: int = 3) -> list:
             "agent": agent_short,
             "file_scope": r["file_path"],
             "dismissals": r["dismissals"],
-            "reason": f"Dismissed {r['dismissals']}x as false positive",
+            "reason": f"Dismissed as false positive in {r['dismissals']} run(s)",
             "source_ids": r["finding_ids"].split(",") if r["finding_ids"] else [],
         })
 
