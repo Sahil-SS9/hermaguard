@@ -197,31 +197,16 @@ def new_markers(path: str, lines: list, gaps: list = (), removed: list = ()) -> 
             return ""                     # goes on over more lines: take it as every rule
         return re.split(r"\*/|--", named)[0].strip()
 
-    def below(tool, first, rule_list):
-        """One reach per named rule, each to the comment that surely enables it
-        again. Followed for ESLint only: ruff and gosec go to the file's end."""
-        for rule in sorted(rule_names(rule_list)) or [""]:
-            last = sys.maxsize
-            for n in range(first, len(text) + 1) if tool == "eslint" else ():
-                match = ENDING[tool].search(text[n - 1])
-                if match and "*/" in match["rules"]:
-                    enabled = rule_names(rules(match))
-                    if not enabled or rule in enabled:
-                        last = n
-                        break
-            reach.append([tool, first, last, rule])
-
-    reach: list = []
+    # A comment that reaches down is taken to reach the end of the file. Finding
+    # where it stops means parsing comments: words in a string or a description
+    # can look like an "enable", and then a hidden finding would not count.
+    reach = []
     for n in lines:
         for tool, marker, extent in REACHING:
             match = marker.search(text[n - 1]) if n <= len(text) else None
-            if not match:
-                continue
-            if extent == "below":
-                below(tool, n, rules(match))
-            else:
-                first, last = (n + 1, n + 1) if extent == "next" else (0, sys.maxsize)
-                reach.append([tool, first, last, rules(match)])
+            if match:
+                first = {"file": 0, "below": n, "next": n + 1}[extent]
+                reach.append([tool, first, n + 1 if extent == "next" else sys.maxsize, rules(match)])
     for n in gaps:                        # what follows the comment is now something else
         for tool, marker, extent in REACHING:
             match = marker.search(text[n - 1]) if extent == "next" and 0 < n <= len(text) else None
@@ -231,7 +216,7 @@ def new_markers(path: str, lines: list, gaps: list = (), removed: list = ()) -> 
         for tool, ending in ENDING.items():
             match = ending.search(gone)
             if match:
-                below(tool, follows, rules(match))
+                reach.append([tool, follows, sys.maxsize, rules(match)])
     return {"reach": reach, "gaps": list(gaps)} if reach or gaps else {}
 
 
