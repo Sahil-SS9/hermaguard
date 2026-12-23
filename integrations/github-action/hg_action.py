@@ -503,6 +503,7 @@ def render_comment(*, state, reason, manifest, report, findings, hidden_before, 
         f"| Sent to the scanner | {scanned} |",
         f"| Examined | {stats.get('files_examined', 0)} |",
         f"| Tools run | {safe(', '.join(stats.get('tools_run', [])) or 'none', 120)} |",
+        f"| Tool off | {safe(' '.join(stats.get('tools_off', [])), 200) or 'none'} |",
         f"| Tools skipped | {safe('; '.join(stats.get('tools_skipped', [])) or 'none', 240)} |",
         f"| Result state | `{state}` |",
     ]

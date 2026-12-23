@@ -144,6 +144,9 @@ hermaguard-prescan --files <changed-files-list> --output /tmp/hermaguard/prescan
   rules and source comments that skip checks. Pass rules from the base branch
   with `--rules`, and run once with `--ignore-inline-suppressions` to see what
   the comments hide.
+- Rust files are read by Semgrep only. clippy has to build the crate, and a build
+  script or macro in it can run anything, so it runs only with `--allow-build`.
+  Use that on your own code, never on a stranger's change.
 - For many files use `--files-from <path>` (one per line), not a
   space-separated list.
 

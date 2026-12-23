@@ -6,6 +6,17 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed - clippy never ran on Rust files
+
+- The pre-scan looked for a program called `clippy`, which does not exist, so every
+  Rust change came back with a scanner missing. clippy now works, but only with
+  the new `--allow-build` option: it builds the crate, and a build script or macro
+  in a stranger's change could run anything. Without the option Rust files are
+  read by Semgrep alone, and `stats.tools_off` says that clippy was not used.
+- A crate that does not build is not a clean result. A `.rs` file that no crate
+  target includes is not read by clippy, and it does not say so. The GitHub Action
+  never builds Rust.
+
 ### Fixed - Go files were never scanned
 
 - **Security:** gosec takes packages, but the pre-scan gave it files. It read

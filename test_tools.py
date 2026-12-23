@@ -155,8 +155,8 @@ class TestPreScan(unittest.TestCase):
     def test_clippy_parser_real_output(self):
         sample = json.dumps({
             "reason": "compiler-message",
-            "message": {"code": {"code": "clippy::needless_return"}, "message": "unneeded return statement", "level": "warning"},
-            "spans": [{"file_name": "src/lib.rs", "line_start": 42}]
+            "message": {"code": {"code": "clippy::needless_return"}, "message": "unneeded return statement", "level": "warning",
+                        "spans": [{"file_name": "src/lib.rs", "line_start": 42, "line_end": 43, "is_primary": True}]}
         })
         findings = self.mod._parse_cargo(sample + "\n")
         self.assertEqual(len(findings), 1)
