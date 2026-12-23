@@ -320,11 +320,25 @@ def _watch(target, traced, lines, in_function, cited, marker, folder):
                     (not in_function or bool(code.co_flags & 1)) and any(n in wanted for _, _, n in code.co_lines()))
             return relevant[code]
         def on_purpose(tb):                # a raise statement in the target, not a bare re-raise
+            if tb is None:                 # await or yield from finishing normally
+                return False
             while tb.tb_next is not None:
                 tb = tb.tb_next
             code, at = tb.tb_frame.f_code, tb.tb_lasti
             return is_target(code.co_filename) and opname[code.co_code[at]] == "RAISE_VARARGS" and code.co_code[at + 1] > 0
         def trace(frame, event, arg):
+            # An error in here would surface inside the target and look like its
+            # fault. Swallow it, and leave notes that rule out REFUTED.
+            try:
+                return follow(frame, event, arg)
+            except Exception:
+                try:
+                    note("raised")
+                    note("broke")
+                except Exception:
+                    pass
+                return trace
+        def follow(frame, event, arg):
             if event == "call":
                 if len(seen) == 4 or not is_target(frame.f_code.co_filename) or not matters(frame.f_code):
                     return None
@@ -610,8 +624,8 @@ def _run_once(poc_path, target_path, expect_fail, expect_output, timeout, line, 
             evidence["signal"] = ("expected signal not observed, but an error left the cited code — check whether the "
                                   "PoC hid it" if "raised" in notes else
                                   "the cited line itself never ran, so this says nothing about it")
-        # A fixed copy may reject bad input with an error of its own, but an
-        # accidental error means it broke in another way.
+        # A fixed copy may reject bad input with a raise of its own (a common
+        # fix), but an accidental error means it broke in another way.
         evidence["clean"] = (not failed and not matched and exercised != "no" and "broke" not in notes
                              and "Traceback (most recent call last)" not in combined)
         return evidence

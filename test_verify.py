@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -570,6 +571,24 @@ class TestTargetMustRun(unittest.TestCase):
         ev = self.run_poc("import app\ntry:\n    app.f(0)\nexcept ZeroDivisionError:\n    pass\n", target_text=app,
                           expect_fail=True, line=3)
         self.assertEqual(ev["verdict"], "UNVERIFIED", ev)
+
+    def test_async_code_and_delegating_generators_run_normally(self):
+        app = ("import asyncio\nasync def inner():\n    await asyncio.sleep(0)\n    return 42\n"
+               "async def outer():\n    return await inner()\n"
+               "def part():\n    yield 1\n    return 2\ndef whole():\n    x = yield from part()\n    return x\n")
+        for poc, line in (("import app, asyncio\nassert asyncio.run(app.outer()) == 42\n", 6),
+                          ("import app\nassert list(app.whole()) == [1]\n", 11)):
+            with self.subTest(line=line):
+                ev = self.run_poc(poc, target_text=app, expect_fail=True, line=line)
+                self.assertEqual((ev["verdict"], ev["exit_code"]), ("REFUTED", 0), ev)
+
+    def test_a_failure_in_the_watcher_is_never_evidence(self):
+        broken = V._WATCH.replace("        def follow(frame, event, arg):\n",
+                                  "        def follow(frame, event, arg):\n            raise RuntimeError('watcher bug')\n")
+        self.assertNotEqual(broken, V._WATCH)
+        with mock.patch.object(V, "_WATCH", broken):
+            ev = self.run_poc("import app\napp.safe()\n", expect_fail=True, line=2)
+        self.assertEqual((ev["verdict"], ev["exit_code"]), ("UNVERIFIED", 0), ev)
 
     def test_running_out_of_items_is_an_error_too(self):
         app = ("def first(items):\n    return next(iter(items))\n"
