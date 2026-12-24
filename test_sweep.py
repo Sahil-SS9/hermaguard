@@ -93,6 +93,16 @@ class Sweep(unittest.TestCase):
         if "read_tenant" in names:          # it executes SQL, but writes nothing of the tenant
             self.assertGreater(names.index("read_tenant"), names.index("mint_key"))
 
+    def test_rust_and_javascript_functions_are_found(self):
+        base = self.commit({"save.rs": "pub fn save_tags(tags: &str) {\n    db.insert(tags);\n}\n",
+                            "app.js": "export function saveTags(tags) {\n  db.insert(tags);\n}\n",
+                            "other.rs": "fn unrelated() {}\n"})
+        self.commit({"handler.rs": "pub fn create(tags: &str) {\n    if tag_over_cap(tags) {\n        return;\n    }\n    db.insert(tags);\n}\n"})
+        out = self.sweep(base)
+        self.assertIn(("save.rs", "save_tags"), self.flagged(out))
+        self.assertIn(("app.js", "saveTags"), self.flagged(out))
+        self.assertNotIn(("handler.rs", "create"), self.flagged(out))
+
     def test_cli_json_and_exit_codes(self):
         base = self.commit({"a.py": "def f(tag):\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})
         self.commit({"a.py": "def f(tag):\n    if len(tag) > 10:\n        raise ValueError('too long')\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})

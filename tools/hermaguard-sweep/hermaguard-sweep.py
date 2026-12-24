@@ -161,8 +161,24 @@ def guard_tokens(added_text):
     return rule_words - subjects, lines
 
 
+def _braced_end(rows, i):
+    """Line index of the brace that closes the block opened on rows[i]."""
+    depth = 0
+    seen = False
+    for j in range(i, len(rows)):
+        for ch in rows[j]:
+            if ch == "{":
+                depth += 1
+                seen = True
+            elif ch == "}":
+                depth -= 1
+        if seen and depth <= 0:
+            return j
+    return len(rows) - 1
+
+
 def function_blocks(path, text):
-    """[(name, start_line, end_line, body_text)] for Go and Python files."""
+    """[(name, start_line, end_line, body_text)] for Go, Python, Rust and JS/TS files."""
     rows = text.splitlines()
     out = []
     if path.endswith(".go"):
@@ -191,6 +207,28 @@ def function_blocks(path, text):
                     j += 1
                 out.append((m[2], i + 1, j, "\n".join(rows[i:j])))
                 i = j
+            else:
+                i += 1
+    elif path.endswith(".rs"):
+        i = 0
+        while i < len(rows):
+            m = re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)", rows[i])
+            if m and "{" in "".join(rows[i:i + 3]):
+                j = _braced_end(rows, i)
+                out.append((m[1], i + 1, j + 1, "\n".join(rows[i:j + 1])))
+                i = j + 1
+            else:
+                i += 1
+    elif path.endswith((".js", ".jsx", ".ts", ".tsx")):
+        i = 0
+        while i < len(rows):
+            m = re.match(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(", rows[i])
+            if not m:
+                m = re.match(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{", rows[i])
+            if m:
+                j = _braced_end(rows, i)
+                out.append((m[1], i + 1, j + 1, "\n".join(rows[i:j + 1])))
+                i = j + 1
             else:
                 i += 1
     return out
