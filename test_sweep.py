@@ -81,6 +81,18 @@ class Sweep(unittest.TestCase):
         out = self.sweep(base)
         self.assertEqual(out["candidates"], [])
 
+    def test_guard_call_arguments_anchor_the_sweep_and_writers_rank_first(self):
+        base = self.commit({"mint.py": "def mint_key(conn, tenantID):\n    return insert_api_key(conn, tenantID)\n",
+                            "reader.py": "def read_tenant(conn, tenantID):\n    return conn.execute(\"SELECT * FROM tenants\").fetchone()\n"})
+        self.commit({"handler.py": "def create(conn, tenantID):\n    if not lock_assignable_tenant(conn, tenantID):\n        raise ValueError('offboarding')\n    return store(tenantID)\n"})
+        out = self.sweep(base)
+        names = [c["function"] for c in out["candidates"]]
+        self.assertEqual(names[0], "mint_key")
+        mint = next(c for c in out["candidates"] if c["function"] == "mint_key")
+        self.assertTrue(mint["written"])
+        if "read_tenant" in names:          # it executes SQL, but writes nothing of the tenant
+            self.assertGreater(names.index("read_tenant"), names.index("mint_key"))
+
     def test_cli_json_and_exit_codes(self):
         base = self.commit({"a.py": "def f(tag):\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})
         self.commit({"a.py": "def f(tag):\n    if len(tag) > 10:\n        raise ValueError('too long')\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})

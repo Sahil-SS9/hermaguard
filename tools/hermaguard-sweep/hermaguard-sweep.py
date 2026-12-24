@@ -26,6 +26,7 @@ Exit: 0 analysis ran (even with 0 candidates); 2 on input/usage error.
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -243,82 +244,118 @@ def file_mentions(repo, names):
     return out
 
 
+def _norm(text):
+    return text.replace("_", "").lower()
+
+
+def _anchor_rx(anchor):
+    stem = _norm(anchor)
+    if stem.endswith("s") and len(stem) > 3:
+        stem = stem[:-1]
+    return re.compile(r"(?<![a-z0-9])" + re.escape(stem) + r"s?(?![a-z0-9])")
+
+
+def guard_arg_anchors(added_text):
+    """The data a rule is checked on: identifiers passed to functions called
+    inside guard lines (TagOverCap(tags), lockAssignableTenant(ctx, tx, p.TenantID))."""
+    counts = {}
+    for path, rows in added_text.items():
+        if TEST_PATH.search(path) or not path.endswith(SOURCE_EXTS):
+            continue
+        for text in rows:
+            if not is_guard_line(text):
+                continue
+            for m in re.finditer(r"([A-Za-z_][\w.]*)\s*\(([^()]*)\)", text):
+                for arg in m.group(2).split(","):
+                    for w in re.findall(r"[A-Za-z_]\w*", arg):
+                        w = w.split(".")[-1]
+                        if len(w) >= 3 and w not in STOP and w.lower() not in BUILTINS:
+                            counts[w] = counts.get(w, 0) + 1
+    return counts
+
+
+SQL_LITERAL = re.compile(r'"[^"\n]*"|\'[^\'\n]*\'|`[^`]*`')
+SQL_WRITE = re.compile(r"\b(INSERT|UPDATE|DELETE|UPSERT|REPLACE)\b", re.I)
+
+
+def is_write_of(body, anchor):
+    """The function writes the anchor: in a SQL write, or by assigning it."""
+    rx = _anchor_rx(anchor)
+    for m in SQL_LITERAL.finditer(body):
+        lit = m.group(0)
+        if SQL_WRITE.search(lit) and rx.search(_norm(lit)):
+            return True
+    if re.search(r"(?i)(?<![A-Za-z0-9_])" + re.escape(anchor) + r"\s*[:=]", body):
+        return True
+    # a write-like helper called with the anchor as an argument: insertApiKeyTx(..., tenantID, ...)
+    return bool(re.search(r"(?i)\b(insert|create|upsert|update|save|mint|provision|write|put|add|set|store|assign|grant|register|remove)\w*\("
+                          r"[^)]{0,300}?(?<![A-Za-z0-9_])" + re.escape(anchor) + r"(?![A-Za-z0-9_])", body))
+
+
 def analyse(repo, base, head, max_candidates=40, include_tests=False):
     base_sha = _run_git(repo, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
     head_sha = _run_git(repo, "rev-parse", "--verify", "--end-of-options", f"{head}^{{commit}}").strip()
     diff = _run_git(repo, "diff", "-U0", "--no-color", "--text", base_sha, head_sha)
     added, added_text = parse_diff(diff)
-    g_tokens, g_line_texts = guard_tokens(added_text)
+    g_tokens, _ = guard_tokens(added_text)
     g_lines = [(p, t) for p, rows in added_text.items() for t in rows if is_guard_line(t)]
     changed_files = sorted(added)
-    changed_text = {p: "\n".join(added_text[p]) for p in changed_files}
 
-    # Anchors: the data the change is about, as named in its added lines, that
-    # also occurs somewhere in the repository (the changed files included).
-    mentions = subject_tokens(added_text) - g_tokens
-    guard_subjects = set()
-    for path, rows in added_text.items():
-        if TEST_PATH.search(path) or not path.endswith(SOURCE_EXTS):
-            continue
-        for text in rows:
-            if is_guard_line(text):
-                subj, rules = _classify(text)
-                guard_subjects |= subj - rules
-                for m in re.finditer(r"[A-Za-z_][A-Za-z0-9_]*", text):
-                    w = m.group(0)
-                    if w[:1].isupper() and not w.isupper() and len(w) >= 4 and re.search(r"[a-z]", w) \
-                            and not is_guard_call(text, w) and w not in STOP:
-                        guard_subjects.add(w)
-    if guard_subjects - g_tokens:
-        mentions = (guard_subjects - g_tokens) | {m for m in mentions if m in guard_subjects}
-    counts = file_mentions(repo, sorted(mentions)[:200])
-    anchors = sorted((m for m, n in counts.items() if 1 <= n), key=lambda m: (counts[m], m))[:80]
-    import math
-    anchor_res = []
-    for a in anchors:
-        stem = a[:-1] if a.lower().endswith("s") and len(a) > 3 else a
-        weight = 1.0 / (1.0 + math.log2(counts[a] + 1))     # rarer data is the sharper clue
-        anchor_res.append((a, weight, re.compile(r"(?i)(?<![A-Za-z0-9_])" + re.escape(stem) + r"s?(?![A-Za-z0-9_])")))
+    # Anchors: the data the guard calls are given (tags, TenantID).
+    ga = guard_arg_anchors(added_text)
+    if not ga:                      # a guard with no call (if x > 10): use its identifiers
+        for path, rows in added_text.items():
+            if TEST_PATH.search(path) or not path.endswith(SOURCE_EXTS):
+                continue
+            for text in rows:
+                if is_guard_line(text):
+                    subj, rules = _classify(text)
+                    for w in subj - rules:
+                        ga[w] = ga.get(w, 0) + 1
+    anchors = sorted(ga, key=lambda a: (-ga[a], a))[:40]
 
-    # Index every source file's functions once.
     sources = []
-    listed = _run_git(repo, "ls-files", "-z", *[f"*{e}" for e in SOURCE_EXTS]).split("\0")
-    for name in listed:
+    for name in _run_git(repo, "ls-files", "-z", *[f"*{e}" for e in SOURCE_EXTS]).split("\0"):
         if not name:
             continue
         try:
-            text = Path(repo, name).read_text(encoding="utf-8", errors="replace")
+            sources.append((name, Path(repo, name).read_text(encoding="utf-8", errors="replace")))
         except OSError:
             continue
-        sources.append((name, text))
 
-    changed_spans = {}
-    for p in changed_files:
-        changed_spans[p] = (min(added[p]), max(added[p])) if added[p] else (0, 0)
-
-    candidates, seen = [], set()
+    funcs = []
     for name, text in sources:
-        if not include_tests and re.search(r"(^|/)(tests?|__tests__)/|(^|/)test_[^/]*$|_test\.\w+$|Tests?\.\w+$", name):
+        if not include_tests and TEST_PATH.search(name):
             continue
         for fn, start, end, body in function_blocks(name, text):
-            matched = [(a, w) for a, w, rx in anchor_res if rx.search(body)]
-            hits = sorted(a for a, _ in matched)
-            if not hits:
-                continue
-            if not SINK_WORDS.search(body) and not SINK_WORDS.search(fn):
-                continue
-            if any(re.search(r"(?<![A-Za-z0-9_])" + re.escape(g) + r"(?![A-Za-z0-9_])", body) for g in g_tokens):
-                continue
-            key = (name, fn, start)
-            if key in seen:
-                continue
-            seen.add(key)
-            score = round(sum(w for _, w in matched), 2)
-            candidates.append({"file": name, "line": start, "function": fn, "score": score, "anchors": hits[:8],
-                               "in_changed_file": name in changed_text,
-                               "in_changed_function": name in changed_spans and changed_spans[name][0] <= start <= changed_spans[name][1]})
+            funcs.append((name, fn, start, body, _norm(body)))
 
-    # changed-file siblings that still show up rank first only when their function was NOT the changed one
+    ff = {a: sum(1 for *_x, bn in funcs if _anchor_rx(a).search(bn)) for a in anchors}
+    anchors = [a for a in anchors if 0 < ff[a] <= 400]
+    anchor_res = [(a, _anchor_rx(a), ff[a]) for a in anchors]
+
+    changed_spans = {p: (min(added[p]), max(added[p])) if added[p] else (0, 0) for p in changed_files}
+
+    candidates, seen = [], set()
+    for name, fn, start, body, bn in funcs:
+        matched = [(a, n, rx) for a, rx, n in anchor_res if rx.search(bn)]
+        if not matched:
+            continue
+        if not SINK_WORDS.search(body) and not SINK_WORDS.search(fn):
+            continue
+        if any(re.search(r"(?<![A-Za-z0-9_])" + re.escape(g) + r"(?![A-Za-z0-9_])", body) for g in g_tokens):
+            continue
+        key = (name, fn, start)
+        if key in seen:
+            continue
+        seen.add(key)
+        written = [a for a, _n, _rx in matched if is_write_of(body, a)]
+        score = round(sum((2.5 if a in written else 1.0) / math.sqrt(n + 1) for a, n, _rx in matched), 2)
+        candidates.append({"file": name, "line": start, "function": fn, "score": score,
+                           "anchors": sorted(a for a, _n, _rx in matched)[:8], "written": written[:8],
+                           "in_changed_file": name in changed_spans,
+                           "in_changed_function": name in changed_spans and changed_spans[name][0] <= start <= changed_spans[name][1]})
+
     candidates.sort(key=lambda c: (-c["score"], c["file"], c["line"]))
     top = candidates[:max_candidates]
     return {

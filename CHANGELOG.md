@@ -10,9 +10,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Reads a diff's guard lines and finds other functions that write the same data
   without the guard. Candidates for a reviewer to check, never findings.
-  Early evaluation on the real-change corpus: it surfaces sibling defects other
-  reviews missed (ranked 1st-4th on two cases) but is noisy; not wired into the
-  skill yet.
+  Anchors are the data passed to the guard's own calls (TagOverCap(tags),
+  lockAssignableTenant(..., TenantID)); candidates that WRITE the anchor rank
+  first. On the corpus: tenant-offboarding 21 candidates with the key-mint site
+  at 7; tag-cap 295 with UpsertBlock/prepareUpsert in the top 5; executeConfirm
+  at 115. Still noisy; not wired into the skill.
 
 ### Added - look beyond the change, and prove its tests
 
