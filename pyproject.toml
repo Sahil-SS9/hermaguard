@@ -30,6 +30,7 @@ hermaguard-locate = "hermaguard_tools.locate:main"
 hermaguard-role-patterns = "hermaguard_tools.role_patterns:main"
 hermaguard-sanitize = "hermaguard_tools.sanitize:main"
 hermaguard-verify = "hermaguard_tools.verify:main"
+hermaguard-proof = "hermaguard_tools.proof:main"
 hermaguard-grader = "hermaguard_tools.grader:main"
 hermaguard-prescan = "hermaguard_tools.prescan:main"
 hermaguard-compile-rules = "hermaguard_tools.compile_rules:main"
@@ -50,6 +51,7 @@ hermaguard_tools = ["*.py"]
     "tools/hermaguard-role-patterns/hermaguard-role-patterns.py",
     "tools/hermaguard-sanitize/hermaguard-sanitize.py",
     "tools/hermaguard-verify/hermaguard-verify.py",
+    "tools/hermaguard-proof/hermaguard-proof.py",
     "tools/hermaguard-grader/hermaguard_grader.py",
     "tools/hermaguard-prescan/hermaguard-prescan.py",
     "tools/hermaguard-compile-rules/hermaguard-compile-rules.py",

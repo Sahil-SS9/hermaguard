@@ -82,6 +82,7 @@ hermaguard/
 │   ├── hermaguard-prescan/           # Deterministic pre-scan CLI (+ suppression rules)
 │   ├── hermaguard-coverage/          # Coverage checklist (32 bug classes)
 │   ├── hermaguard-verify/            # PoC sandbox runner (VERIFIED/REFUTED/UNVERIFIED)
+│   ├── hermaguard-proof/             # Do the new tests fail on the old code?
 │   ├── hermaguard-locate/            # SHERLOC-style fault localization
 │   ├── hermaguard-role-patterns/     # Agent-specific SAST rules
 │   ├── hermaguard-sanitize/          # Prompt-injection sanitizer
