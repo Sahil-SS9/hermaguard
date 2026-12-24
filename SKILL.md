@@ -239,6 +239,15 @@ Reviews miss most in code the change does not touch. Do this yourself first.
    import; and the other ways in (HTTP, CLI, batch, background job, retry,
    confirming something saved earlier). Search by what the code does, not only
    by the names in the diff.
+
+   ```bash
+   hermaguard-sweep --repo . --base <base> --head <head> --print-top 20
+   ```
+
+   It reads the guard lines in the diff, takes the data the guard calls are
+   given as the anchor, and lists other functions that write that data without
+   the guard's own words. Candidates are leads, not findings: open each one and
+   mark it in step 3. Test files are skipped unless `--include-tests`.
 3. **Open each place and mark it** `holds`, `missing` or `not applicable`, with
    file and line. A `missing` place is a finding even though the change never
    touched it: the change says the fault is fixed and it can still happen. "Out
