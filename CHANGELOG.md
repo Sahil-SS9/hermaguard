@@ -6,6 +6,14 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added - experimental: hermaguard-sweep (prototype)
+
+- Reads a diff's guard lines and finds other functions that write the same data
+  without the guard. Candidates for a reviewer to check, never findings.
+  Early evaluation on the real-change corpus: it surfaces sibling defects other
+  reviews missed (ranked 1st-4th on two cases) but is noisy; not wired into the
+  skill yet.
+
 ### Added - look beyond the change, and prove its tests
 
 - The review starts by writing down the rule a change adds and checking every

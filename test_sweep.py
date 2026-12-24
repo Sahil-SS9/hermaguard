@@ -1,0 +1,100 @@
+"""hermaguard-sweep on small real repositories."""
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+SCRIPT = ROOT / "tools/hermaguard-sweep/hermaguard-sweep.py"
+import importlib.util
+spec = importlib.util.spec_from_file_location("hermaguard_sweep", SCRIPT)
+SWEEP = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(SWEEP)
+
+
+class Sweep(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name, "repo")
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "t@t")
+        self.git("config", "user.name", "t")
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, files):
+        for name, text in files.items():
+            path = self.repo / name
+            if text is None:
+                path.unlink()
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "c")
+        return self.git("rev-parse", "HEAD")
+
+    def sweep(self, base, head="HEAD", **kw):
+        return SWEEP.analyse(str(self.repo), base, head, **kw)
+
+    def flagged(self, out):
+        return {(c["file"], c["function"]) for c in out["candidates"]}
+
+    def test_a_sibling_writer_without_the_new_guard_is_flagged(self):
+        base = self.commit({"tags.py": "def save_tag(name, tag):\n    return store(name, tag)\n"
+                                        "def save_tag_batch(name, tag):\n    return store(name, tag)\n"})
+        head = self.commit({"tags.py": "def save_tag(name, tag):\n    if len(tag) > 2000:\n        raise ValueError('tag too long')\n    return store(name, tag)\n"
+                                        "def save_tag_batch(name, tag):\n    return store(name, tag)\n"})
+        out = self.sweep(base)
+        self.assertIn(("tags.py", "save_tag_batch"), self.flagged(out))
+        self.assertNotIn(("tags.py", "save_tag"), self.flagged(out))
+        self.assertTrue(out["guard_lines"])
+
+    def test_a_sibling_that_also_has_the_guard_is_not_flagged(self):
+        base = self.commit({"tags.py": "def one(tag):\n    return store(tag)\n\ndef two(tag):\n    return store(tag)\n"})
+        self.commit({"tags.py": "def one(tag):\n    if len(tag) > 2000:\n        raise ValueError('tag too long')\n    return store(tag)\n"
+                                "def two(tag):\n    if len(tag) > 2000:\n        raise ValueError('tag too long')\n    return store(tag)\n"})
+        self.assertEqual(self.sweep(base)["candidates"], [])
+
+    def test_go_writer_without_the_check_is_flagged(self):
+        base = self.commit({"handler.go": "func Create(w http.ResponseWriter, r *http.Request) {\n\tstore.Save(r.FormValue(\"tags\"))\n}\n",
+                            "store.go": "func Save(tags string) {\n\tdb.Exec(\"UPDATE blocks SET tags = ?\", tags)\n}\n",
+                            "other.go": "func Unrelated() {\n\tprintln(\"hello\")\n}\n"})
+        self.commit({"handler.go": "func Create(w http.ResponseWriter, r *http.Request) {\n\ttags := r.FormValue(\"tags\")\n\tif len(tags) > MaxTagBytes {\n\t\treturn\n\t}\n\tstore.Save(tags)\n}\n"})
+        out = self.sweep(base)
+        self.assertIn(("store.go", "Save"), self.flagged(out))
+
+    def test_a_change_without_a_guard_gives_no_candidates(self):
+        base = self.commit({"a.py": "def f(x):\n    return x + 1\n"})
+        self.commit({"a.py": "def f(x):\n    return x + 2\n"})
+        out = self.sweep(base)
+        self.assertEqual((out["guard_lines"], out["candidates"]), ([], []))
+
+    def test_a_guard_token_keeps_the_changed_function_out(self):
+        base = self.commit({"a.py": "def mint(tenant):\n    return create(tenant)\n"})
+        self.commit({"a.py": "def mint(tenant):\n    if tenant.offboarding:\n        raise ValueError('offboarding')\n    return create(tenant)\n"})
+        out = self.sweep(base)
+        self.assertEqual(out["candidates"], [])
+
+    def test_cli_json_and_exit_codes(self):
+        base = self.commit({"a.py": "def f(tag):\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})
+        self.commit({"a.py": "def f(tag):\n    if len(tag) > 10:\n        raise ValueError('too long')\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})
+        out = Path(self.tmp.name, "o.json")
+        done = subprocess.run([sys.executable, str(SCRIPT), "--repo", str(self.repo), "--base", base, "--json", str(out)],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        data = json.loads(out.read_text())
+        self.assertEqual(data["tool"], "hermaguard-sweep")
+        self.assertTrue(any(c.get("function") == "g" for c in data["candidates"]))
+        bad = subprocess.run([sys.executable, str(SCRIPT), "--repo", str(self.repo), "--base", "nope"],
+                             capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

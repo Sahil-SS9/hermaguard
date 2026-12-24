@@ -20,6 +20,7 @@ TOOL_LAYOUT = {
     "sanitize": ("hermaguard-sanitize", "hermaguard-sanitize"),
     "verify": ("hermaguard-verify", "hermaguard-verify"),
     "proof": ("hermaguard-proof", "hermaguard-proof"),
+    "sweep": ("hermaguard-sweep", "hermaguard-sweep"),
     "grader": ("hermaguard-grader", "hermaguard_grader"),
     "prescan": ("hermaguard-prescan", "hermaguard-prescan"),
     "compile_rules": ("hermaguard-compile-rules", "hermaguard-compile-rules"),
