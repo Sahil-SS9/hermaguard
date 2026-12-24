@@ -113,6 +113,28 @@ class Sweep(unittest.TestCase):
         out2 = self.sweep(base, "HEAD")                   # HEAD is base: nothing to report
         self.assertEqual(out2["candidates"], [])
 
+    def test_one_guard_does_not_hide_a_missing_other_rule(self):
+        base = self.commit({"w.py": "def save_both(tags, tenant):\n    return store(tags, tenant)\n"})
+        self.commit({"h.py": "def create(tags, tenant):\n    if tag_over_cap(tags):\n        raise ValueError('tag')\n    if lock_tenant(tenant) is False:\n        raise ValueError('tenant')\n    return store(tags, tenant)\n"})
+        out = self.sweep(base)
+        cands = {c["function"]: c for c in out["candidates"]}
+        self.assertIn("save_both", cands)
+        self.assertEqual(set(cands["save_both"]["unmet"]), {"tags", "tenant"})
+
+    def test_a_call_less_guard_still_adds_its_anchor(self):
+        base = self.commit({"w.py": "def save_tenant(tenant):\n    return store(tenant)\n", "o.py": "def save_one(tags):\n    return store(tags)\n"})
+        self.commit({"h.py": "def create(tags, tenant):\n    if tag_over_cap(tags):\n        raise ValueError('tag')\n    if tenant.blocked:\n        raise ValueError('blocked')\n    return store(tags, tenant)\n"})
+        out = self.sweep(base)
+        names = {c["function"] for c in out["candidates"]}
+        self.assertIn("save_tenant", names)
+        self.assertIn("save_one", names)
+
+    def test_a_brace_in_a_string_does_not_end_a_javascript_function(self):
+        base = self.commit({"s.js": 'function saveTags(tags) {\n  const s = "}";\n  return db.insert(tags);\n}\n'})
+        self.commit({"handler.js": 'function create(tags) {\n  if (tagOverCap(tags)) { throw new Error("cap"); }\n  return db.insert(tags);\n}\n'})
+        out = self.sweep(base)
+        self.assertIn(("s.js", "saveTags"), self.flagged(out))
+
     def test_cli_json_and_exit_codes(self):
         base = self.commit({"a.py": "def f(tag):\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})
         self.commit({"a.py": "def f(tag):\n    if len(tag) > 10:\n        raise ValueError('too long')\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})

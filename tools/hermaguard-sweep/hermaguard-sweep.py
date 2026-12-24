@@ -118,8 +118,9 @@ def _classify(text):
 
     Subjects: identifiers the rule is checked on (arguments, operands).
     Rule words: what marks the rule itself - names being called, CamelCase names
-    and constants, literal words. `if store.TagOverCap(tags)` -> subject tags,
-    rule word TagOverCap.
+    and constants. Literal words are left out: `raise ValueError('tenant')`
+    marks the rule with ValueError, not with the word tenant.
+    `if store.TagOverCap(tags)` -> subject tags, rule word TagOverCap.
     """
     subjects, rules = set(), set()
     for m in re.finditer(r"[A-Za-z_][A-Za-z0-9_]*", text):
@@ -133,40 +134,90 @@ def _classify(text):
             rules.add(w)
         elif len(w) >= 2:
             subjects.add(w)
-    for m in STRING.finditer(text):
-        lit = next(g for g in m.groups() if g)
-        for w in IDENT.findall(lit):
-            if len(w) >= 4 and w not in STOP and w.lower() not in STOP:
-                rules.add(w)
     return subjects, rules
 
 
 TEST_PATH = re.compile(r"(^|/)(tests?|__tests__)/|(^|/)test_[^/]*$|_test\.\w+$|Tests?\.\w+$")
 
 
-def guard_tokens(added_text):
-    """(guard tokens, guard lines): what marks the rule, and the lines that carry it.
+def guard_rules(added_text):
+    """[(path, text, anchors, rule_words)] per guard line in source files.
 
-    Test files are left out: they carry most of the diff and none of the rule."""
-    subjects, rule_words, lines = set(), set(), []
+    Anchors: identifiers passed to calls on the line (TagOverCap(tags)); a guard
+    with no call (if x > 10, if tenant.blocked) uses its own identifiers.
+    Rule words: what the line calls or compares against - called functions,
+    CamelCase names, constants, literal words - minus its own anchors. Kept
+    per line so one rule's words never excuse a missing other rule.
+    """
+    out = []
     for path, rows in added_text.items():
         if TEST_PATH.search(path) or not path.endswith(SOURCE_EXTS):
             continue
-        for text in rows:
-            if is_guard_line(text):
-                subj, rules = _classify(text)
-                rule_words |= rules
-                subjects |= subj
-                lines.append(text.strip())
-    return rule_words - subjects, lines
+        last_idx, last_row = None, -10
+        for k, text in enumerate(rows):
+            if not is_guard_line(text):
+                continue
+            stripped = text.strip()
+            consequent = stripped.startswith(("raise ", "return ", "panic(", "assert "))
+            if consequent and last_idx is not None and k - last_row <= 3:
+                # the raise/return carries the words of the guard line just above it
+                pth, t0, a0, r0, c0 = out[last_idx]
+                _sub, r1 = _classify(text)
+                out[last_idx] = (pth, t0, a0, r0 | r1, c0)
+                last_row = k
+                continue
+            anchors = set()
+            for m in re.finditer(r"([A-Za-z_][\w.]*)\s*\(([^()]*)\)", text):
+                for arg in m.group(2).split(","):
+                    arg = re.sub(r"\"[^\"]*\"|'[^']*'|`[^`]*`", " ", arg)   # literal text is not an anchor
+                    for w in re.findall(r"[A-Za-z_]\w*", arg):
+                        w = w.split(".")[-1]
+                        if len(w) >= 3 and w not in STOP and w.lower() not in BUILTINS:
+                            anchors.add(w)
+            subj, rules = _classify(text)
+            from_call = bool(anchors)
+            if not anchors:
+                anchors = {w for w in subj if len(w) >= 3}
+                for m in re.finditer(r"[A-Za-z_][A-Za-z0-9_]*", text):
+                    w = m.group(0)
+                    after = text[m.end():].lstrip()[:1]
+                    if w[:1].isupper() and not w.isupper() and len(w) >= 4 and re.search(r"[a-z]", w) \
+                            and after != "(" and w not in STOP:
+                        anchors.add(w)
+            out.append((path, stripped, anchors, rules - anchors, from_call))
+            last_idx, last_row = len(out) - 1, k
+    return out
+
+
+def _code_line(row):
+    """The row with string literals and // comments blanked, for brace counting."""
+    out, i, quote = [], 0, None
+    while i < len(row):
+        ch = row[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in "\"'`":
+            quote = ch
+            i += 1
+            continue
+        if row.startswith("//", i):
+            break
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _braced_end(rows, i):
     """Line index of the brace that closes the block opened on rows[i]."""
-    depth = 0
-    seen = False
+    depth, seen = 0, False
     for j in range(i, len(rows)):
-        for ch in rows[j]:
+        for ch in _code_line(rows[j]):
             if ch == "{":
                 depth += 1
                 seen = True
@@ -245,24 +296,6 @@ def _anchor_rx(anchor):
     return re.compile(r"(?<![a-z0-9])" + re.escape(stem) + r"s?(?![a-z0-9])")
 
 
-def guard_arg_anchors(added_text):
-    """The data a rule is checked on: identifiers passed to functions called
-    inside guard lines (TagOverCap(tags), lockAssignableTenant(ctx, tx, p.TenantID))."""
-    counts = {}
-    for path, rows in added_text.items():
-        if TEST_PATH.search(path) or not path.endswith(SOURCE_EXTS):
-            continue
-        for text in rows:
-            if not is_guard_line(text):
-                continue
-            for m in re.finditer(r"([A-Za-z_][\w.]*)\s*\(([^()]*)\)", text):
-                for arg in m.group(2).split(","):
-                    for w in re.findall(r"[A-Za-z_]\w*", arg):
-                        w = w.split(".")[-1]
-                        if len(w) >= 3 and w not in STOP and w.lower() not in BUILTINS:
-                            counts[w] = counts.get(w, 0) + 1
-    return counts
-
 
 SQL_LITERAL = re.compile(r'"[^"\n]*"|\'[^\'\n]*\'|`[^`]*`')
 SQL_WRITE = re.compile(r"\b(INSERT|UPDATE|DELETE|UPSERT|REPLACE)\b", re.I)
@@ -309,22 +342,21 @@ def analyse(repo, base, head, max_candidates=40, include_tests=False):
     head_sha = _run_git(repo, "rev-parse", "--verify", "--end-of-options", f"{head}^{{commit}}").strip()
     diff = _run_git(repo, "diff", "-U0", "--no-color", "--text", base_sha, head_sha)
     added, added_text = parse_diff(diff)
-    g_tokens, _ = guard_tokens(added_text)
-    g_lines = [(p, t) for p, rows in added_text.items() for t in rows if is_guard_line(t)]
+    gr = guard_rules(added_text)
+    g_lines = [(p, t) for p, t, _a, _r, _c in gr]
     changed_files = sorted(added)
 
-    # Anchors: the data the guard calls are given (tags, TenantID).
-    ga = guard_arg_anchors(added_text)
-    if not ga:                      # a guard with no call (if x > 10): use its identifiers
-        for path, rows in added_text.items():
-            if TEST_PATH.search(path) or not path.endswith(SOURCE_EXTS):
-                continue
-            for text in rows:
-                if is_guard_line(text):
-                    subj, rules = _classify(text)
-                    for w in subj - rules:
-                        ga[w] = ga.get(w, 0) + 1
-    anchors = sorted(ga, key=lambda a: (-ga[a], a))[:40]
+    # Anchors: the data the guard calls are given (tags, TenantID); each anchor
+    # carries only the rule words of the guard lines that name it. A fallback
+    # anchor (a guard with no call) counts for half, being weaker evidence.
+    anchor_counts, anchor_rules, anchor_weight = {}, {}, {}
+    for _p, _t, anchors_here, rules_here, from_call in gr:
+        for a in anchors_here:
+            anchor_counts[a] = anchor_counts.get(a, 0) + 1
+            anchor_rules.setdefault(a, set()).update(rules_here)
+            anchor_weight[a] = max(anchor_weight.get(a, 0.0), 1.0 if from_call else 0.5)
+    g_tokens = set().union(*anchor_rules.values()) if anchor_rules else set()
+    anchors = sorted(anchor_counts, key=lambda a: (-anchor_counts[a] * anchor_weight.get(a, 0.5), a))[:40]
 
     names = [n for n in _run_git(repo, "ls-tree", "-r", "--name-only", "-z", head_sha).split("\0")
              if n.endswith(SOURCE_EXTS)]
@@ -351,16 +383,22 @@ def analyse(repo, base, head, max_candidates=40, include_tests=False):
             continue
         if not SINK_WORDS.search(body) and not SINK_WORDS.search(fn):
             continue
-        if any(re.search(r"(?<![A-Za-z0-9_])" + re.escape(g) + r"(?![A-Za-z0-9_])", body) for g in g_tokens):
+        unmet = [(a, n) for a, n, _rx in matched
+                 if not anchor_rules.get(a)      # a guard with no named rule word cannot be satisfied by name
+                 or not any(re.search(r"(?<![A-Za-z0-9_])" + re.escape(g) + r"(?![A-Za-z0-9_])", body)
+                            for g in anchor_rules[a])]
+        if not unmet:
             continue
         key = (name, fn, start)
         if key in seen:
             continue
         seen.add(key)
         written = [a for a, _n, _rx in matched if is_write_of(body, a)]
-        score = round(sum((2.5 if a in written else 1.0) / math.sqrt(n + 1) for a, n, _rx in matched), 2)
+        score = round(sum((2.5 if a in written else 1.0) * anchor_weight.get(a, 0.5) / math.sqrt(n + 1)
+                          for a, n, _rx in matched), 2)
         candidates.append({"file": name, "line": start, "function": fn, "score": score,
-                           "anchors": sorted(a for a, _n, _rx in matched)[:8], "written": written[:8],
+                           "anchors": sorted(a for a, _n, _rx in matched)[:8],
+                           "unmet": sorted(a for a, _n in unmet)[:8], "written": written[:8],
                            "in_changed_file": name in changed_spans,
                            "in_changed_function": name in changed_spans and changed_spans[name][0] <= start <= changed_spans[name][1]})
 
