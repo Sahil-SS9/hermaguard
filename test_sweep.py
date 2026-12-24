@@ -142,6 +142,13 @@ class Sweep(unittest.TestCase):
                      "sib.py": "def b(tag):\n    return store(tag)\n"})
         self.assertIn(("sib.py", "b"), self.flagged(self.sweep(base)))
 
+    def test_each_assertion_is_its_own_guard(self):
+        base = self.commit({"w.py": "def save_tags(tags):\n    return store(tags)\n\ndef save_tenant(tenant):\n    return store(tenant)\n"})
+        self.commit({"h.py": "def f(tags, tenant):\n    assert valid_tags(tags)\n    assert tenant_active(tenant)\n    return store(tags, tenant)\n"})
+        names = {c["function"] for c in self.sweep(base)["candidates"]}
+        self.assertIn("save_tags", names)
+        self.assertIn("save_tenant", names)
+
     def test_cli_json_and_exit_codes(self):
         base = self.commit({"a.py": "def f(tag):\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})
         self.commit({"a.py": "def f(tag):\n    if len(tag) > 10:\n        raise ValueError('too long')\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})

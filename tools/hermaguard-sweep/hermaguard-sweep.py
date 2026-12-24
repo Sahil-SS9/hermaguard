@@ -158,7 +158,7 @@ def guard_rules(added_text):
             if not is_guard_line(text):
                 continue
             stripped = text.strip()
-            consequent = stripped.startswith(("raise ", "return ", "panic(", "assert "))
+            consequent = stripped.startswith(("raise ", "return ", "panic("))   # an assert is its own check
             if consequent and last_idx is not None and k - last_row <= 3:
                 # the raise/return carries the words of the guard line just above it
                 pth, t0, a0, r0, c0 = out[last_idx]
