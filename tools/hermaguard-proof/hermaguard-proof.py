@@ -63,9 +63,11 @@ def test_files(repo, base, head, extra=()):
 
 def safe_name(name, windows=os.name == "nt"):
     """Whether a path from a git tree stays inside the folder it is written to."""
-    if windows and re.search(r'[\\:]', name):         # separators and drives there
+    parts = name.split("/")
+    if windows and (re.search(r'[\\:]', name)          # separators and drives there
+                    or any(part.rstrip(". ") == "" for part in parts)):
         return False
-    return not any(part.rstrip(". ") == "" or part.lower() == ".git" for part in name.split("/"))
+    return not any(part in ("", ".", "..") or part.lower() == ".git" for part in parts)
 
 
 def export(repo, revision, into):

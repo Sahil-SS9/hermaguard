@@ -192,7 +192,8 @@ class CountingTests(unittest.TestCase):
     def test_paths_that_leave_the_folder_are_refused(self):
         for name, windows, safe in (("a/b.py", True, True), ("..\\..\\victim.txt", True, False), ("C:x", True, False),
                                     ("a/.. /b", True, False), ("a/../b", False, False), (".git/hooks/x", False, False),
-                                    ("a//b", False, False), ("odd\\name", False, True), ("..a/b..", False, True)):
+                                    ("a//b", False, False), ("odd\\name", False, True), ("..a/b..", False, True),
+                                    ("a/.../ ", False, True)):
             with self.subTest(name=name, windows=windows):
                 self.assertEqual(PROOF.safe_name(name, windows), safe)
 
