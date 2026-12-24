@@ -103,6 +103,16 @@ class Sweep(unittest.TestCase):
         self.assertIn(("app.js", "saveTags"), self.flagged(out))
         self.assertNotIn(("handler.rs", "create"), self.flagged(out))
 
+    def test_files_are_read_from_the_head_commit_not_the_checkout(self):
+        base = self.commit({"save.py": "def a(tag):\n    return store(tag)\n"})
+        head = self.commit({"save.py": "def a(tag):\n    if len(tag) > 5:\n        raise ValueError('too long')\n    return store(tag)\n",
+                            "sib.py": "def b(tag):\n    return store(tag)\n"})
+        self.git("checkout", "-q", "--detach", base)     # the checkout is at base now
+        out = self.sweep(base, head)
+        self.assertIn(("sib.py", "b"), self.flagged(out))
+        out2 = self.sweep(base, "HEAD")                   # HEAD is base: nothing to report
+        self.assertEqual(out2["candidates"], [])
+
     def test_cli_json_and_exit_codes(self):
         base = self.commit({"a.py": "def f(tag):\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})
         self.commit({"a.py": "def f(tag):\n    if len(tag) > 10:\n        raise ValueError('too long')\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})

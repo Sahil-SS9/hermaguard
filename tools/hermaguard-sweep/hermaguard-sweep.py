@@ -282,6 +282,28 @@ def is_write_of(body, anchor):
                           r"[^)]{0,300}?(?<![A-Za-z0-9_])" + re.escape(anchor) + r"(?![A-Za-z0-9_])", body))
 
 
+def read_at(repo, rev, paths):
+    """{path: text} for paths as they are at rev - never the working tree."""
+    out = {}
+    if not paths:
+        return out
+    request = "".join(f"{rev}:{p}\n" for p in paths).encode()
+    done = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "cat-file", "--batch"], cwd=repo,
+                          input=request, capture_output=True)
+    data, pos = done.stdout, 0
+    for path in paths:
+        nl = data.index(b"\n", pos)
+        header = data[pos:nl].decode("utf-8", "replace")
+        pos = nl + 1
+        parts = header.split()
+        if len(parts) < 3 or parts[1] == "missing":
+            continue
+        size = int(parts[2])
+        out[path] = data[pos:pos + size].decode("utf-8", "replace")
+        pos += size + 1
+    return out
+
+
 def analyse(repo, base, head, max_candidates=40, include_tests=False):
     base_sha = _run_git(repo, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
     head_sha = _run_git(repo, "rev-parse", "--verify", "--end-of-options", f"{head}^{{commit}}").strip()
@@ -304,14 +326,10 @@ def analyse(repo, base, head, max_candidates=40, include_tests=False):
                         ga[w] = ga.get(w, 0) + 1
     anchors = sorted(ga, key=lambda a: (-ga[a], a))[:40]
 
-    sources = []
-    for name in _run_git(repo, "ls-files", "-z", *[f"*{e}" for e in SOURCE_EXTS]).split("\0"):
-        if not name:
-            continue
-        try:
-            sources.append((name, Path(repo, name).read_text(encoding="utf-8", errors="replace")))
-        except OSError:
-            continue
+    names = [n for n in _run_git(repo, "ls-tree", "-r", "--name-only", "-z", head_sha).split("\0")
+             if n.endswith(SOURCE_EXTS)]
+    blobs = read_at(repo, head_sha, names)
+    sources = [(n, blobs[n]) for n in names if n in blobs]
 
     funcs = []
     for name, text in sources:
