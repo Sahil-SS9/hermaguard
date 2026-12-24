@@ -203,6 +203,11 @@ def _code_line(row):
             i += 1
             continue
         if ch in "\"'`":
+            # in Rust ' is a lifetime after & or <, not the start of a string
+            if ch == "'" and row[:i].rstrip()[-1:] in ("&", "<"):
+                out.append(ch)
+                i += 1
+                continue
             quote = ch
             i += 1
             continue

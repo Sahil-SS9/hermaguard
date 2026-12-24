@@ -149,6 +149,14 @@ class Sweep(unittest.TestCase):
         self.assertIn("save_tags", names)
         self.assertIn("save_tenant", names)
 
+    def test_rust_lifetimes_do_not_swallow_the_function_block(self):
+        base = self.commit({"a.rs": "pub fn save(tags: &'static str) -> bool {\n    db.insert(tags);\n}\n\n"
+                                    "pub fn later(tags: &str) {\n    db.insert(tags);\n}\n"})
+        self.commit({"h.rs": "pub fn create(tags: &str) {\n    if tag_over_cap(tags) {\n        return;\n    }\n    db.insert(tags);\n}\n"})
+        flagged = self.flagged(self.sweep(base))
+        self.assertIn(("a.rs", "save"), flagged)
+        self.assertIn(("a.rs", "later"), flagged)
+
     def test_cli_json_and_exit_codes(self):
         base = self.commit({"a.py": "def f(tag):\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})
         self.commit({"a.py": "def f(tag):\n    if len(tag) > 10:\n        raise ValueError('too long')\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})
