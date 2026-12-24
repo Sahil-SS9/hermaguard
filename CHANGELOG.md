@@ -14,7 +14,7 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lockAssignableTenant(..., TenantID)); candidates that WRITE the anchor rank
   first. On the corpus: tenant-offboarding 21 candidates with the key-mint site
   at 7; tag-cap 295 with UpsertBlock/prepareUpsert in the top 5; executeConfirm
-  at 115. Still noisy; not wired into the skill.
+  at 115. Still noisy; Phase 0e of the skill now names `hermaguard-sweep`.
 
 ### Added - look beyond the change, and prove its tests
 
