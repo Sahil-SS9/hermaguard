@@ -26,6 +26,7 @@ dependencies = []
 
 [project.scripts]
 hermaguard-coverage = "hermaguard_tools.coverage:main"
+hermaguard-sweep = "hermaguard_tools.sweep:main"
 hermaguard-locate = "hermaguard_tools.locate:main"
 hermaguard-role-patterns = "hermaguard_tools.role_patterns:main"
 hermaguard-sanitize = "hermaguard_tools.sanitize:main"
@@ -47,6 +48,7 @@ hermaguard_tools = ["*.py"]
 [tool.setuptools.data-files]
 "share/hermaguard/tools" = [
     "tools/hermaguard-coverage/hermaguard-coverage.py",
+    "tools/hermaguard-sweep/hermaguard-sweep.py",
     "tools/hermaguard-locate/hermaguard-locate.py",
     "tools/hermaguard-role-patterns/hermaguard-role-patterns.py",
     "tools/hermaguard-sanitize/hermaguard-sanitize.py",

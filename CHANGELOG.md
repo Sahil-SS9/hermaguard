@@ -6,6 +6,16 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added - experimental: hermaguard-sweep (prototype)
+
+- Reads a diff's guard lines and finds other functions that write the same data
+  without the guard. Candidates for a reviewer to check, never findings.
+  Anchors are the data passed to the guard's own calls (TagOverCap(tags),
+  lockAssignableTenant(..., TenantID)); candidates that WRITE the anchor rank
+  first. On the corpus: tenant-offboarding 21 candidates with the key-mint site
+  at 7; tag-cap 295 with UpsertBlock/prepareUpsert in the top 5; executeConfirm
+  at 115. Still noisy; Phase 0e of the skill now names `hermaguard-sweep`.
+
 ### Added - look beyond the change, and prove its tests
 
 - The review starts by writing down the rule a change adds and checking every
