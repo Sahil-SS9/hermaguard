@@ -88,10 +88,6 @@ def parse_diff(text):
     return added, added_text
 
 
-def _words(text):
-    return [w for w in IDENT.findall(text) if w not in STOP and len(w) >= 3]
-
-
 BUILTINS = {"len", "cap", "make", "append", "copy", "str", "int", "abs", "sum", "min", "max", "range", "print",
             "isinstance", "getattr", "hasattr", "setattr", "bool", "list", "dict", "set", "type", "func", "case",
             "return", "raise", "assert", "elif", "if", "else", "and", "or", "not", "in", "is", "for", "while"}
@@ -165,40 +161,6 @@ def guard_tokens(added_text):
     return rule_words - subjects, lines
 
 
-def subject_tokens(added_text):
-    """The data the change is about: identifiers from its added guard lines and code."""
-    subs = set()
-    for path, rows in added_text.items():
-        if TEST_PATH.search(path) or not path.endswith(SOURCE_EXTS):
-            continue
-        for text in rows:
-            if is_comment(text) or len(text.strip()) > 400:
-                continue
-            subj, rules = _classify(text)
-            subs |= subj
-            # a field the rule is checked on (APIBase, TenantID) is data, not a rule word
-            for m in re.finditer(r"[A-Za-z_][A-Za-z0-9_]*", text):
-                w = m.group(0)
-                if (w[:1].isupper() and not w.isupper() and not is_guard_call(text, w)
-                        and w not in STOP and len(w) >= 4 and re.search(r"[a-z]", w)):
-                    subs.add(w)
-    return subs
-
-
-def is_guard_call(text, word):
-    return bool(re.search(r"(?<![A-Za-z0-9_])" + re.escape(word) + r"\s*\(", text))
-
-
-def stems(names):
-    """Stem an identifier to match its relatives: tags -> tag, TenantID -> tenantid."""
-    out = set()
-    for n in names:
-        low = n.lower()
-        stem = low[:-1] if low.endswith("s") and len(low) > 3 else low
-        out.add(re.escape(stem))
-    return sorted(out)
-
-
 def function_blocks(path, text):
     """[(name, start_line, end_line, body_text)] for Go and Python files."""
     rows = text.splitlines()
@@ -231,16 +193,6 @@ def function_blocks(path, text):
                 i = j
             else:
                 i += 1
-    return out
-
-
-def file_mentions(repo, names):
-    """{name: number of source files mentioning it}, via git grep."""
-    out = {}
-    for name in names:
-        done = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "grep", "-l", "-w", "-F", name, "--", "*.go", "*.py",
-                               "*.ts", "*.js", "*.rs", "*.java", "*.kt"], cwd=repo, capture_output=True, text=True)
-        out[name] = len([x for x in done.stdout.splitlines() if x])
     return out
 
 
