@@ -135,6 +135,13 @@ class Sweep(unittest.TestCase):
         out = self.sweep(base)
         self.assertIn(("s.js", "saveTags"), self.flagged(out))
 
+    def test_a_newline_in_a_filename_does_not_break_the_reader(self):
+        base = self.commit({"save.py": "def a(tag):\n    return store(tag)\n"})
+        self.commit({"save.py": "def a(tag):\n    if len(tag) > 5:\n        raise ValueError('too long')\n    return store(tag)\n",
+                     "a\nb.py": "def weird(tag):\n    return store(tag)\n",
+                     "sib.py": "def b(tag):\n    return store(tag)\n"})
+        self.assertIn(("sib.py", "b"), self.flagged(self.sweep(base)))
+
     def test_cli_json_and_exit_codes(self):
         base = self.commit({"a.py": "def f(tag):\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})
         self.commit({"a.py": "def f(tag):\n    if len(tag) > 10:\n        raise ValueError('too long')\n    return store(tag)\n\ndef g(tag):\n    return store(tag)\n"})

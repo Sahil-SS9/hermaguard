@@ -358,8 +358,9 @@ def analyse(repo, base, head, max_candidates=40, include_tests=False):
     g_tokens = set().union(*anchor_rules.values()) if anchor_rules else set()
     anchors = sorted(anchor_counts, key=lambda a: (-anchor_counts[a] * anchor_weight.get(a, 0.5), a))[:40]
 
+    # cat-file --batch separates requests by newline, so a filename with one is skipped
     names = [n for n in _run_git(repo, "ls-tree", "-r", "--name-only", "-z", head_sha).split("\0")
-             if n.endswith(SOURCE_EXTS)]
+             if n.endswith(SOURCE_EXTS) and "\n" not in n and "\r" not in n]
     blobs = read_at(repo, head_sha, names)
     sources = [(n, blobs[n]) for n in names if n in blobs]
 
